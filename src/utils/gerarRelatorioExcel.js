@@ -32,21 +32,28 @@ const gerarRelatorioExcel = (servicos, filtros, nomeConsultor, semValores = fals
   });
 
   // 3. Cria a Planilha
-  const ws = XLSX.utils.json_to_sheet(dadosFormatados);
+  const colunas = ["Data", "Canal", "Cliente", "Consultor", "Atividade", "Solicitante", "OS/OP/DPC", "Qtd Horas"];
+  if (!semValores) colunas.push("Valor Hora", "Valor Total");
+  colunas.push("Status", "Nota Fiscal");
+  const ws = XLSX.utils.json_to_sheet(dadosFormatados, { header: colunas });
 
   // 4. Adiciona Totais no final (Opcional, mas fica chique)
   const totalHoras = servicosOrdenados.reduce((acc, s) => acc + parseFloat(s.qtd_horas || 0), 0);
   const totalValor = servicosOrdenados.reduce((acc, s) => acc + parseFloat(s.valor_total || 0), 0);
 
   // Adiciona uma linha vazia e depois os totais
-  XLSX.utils.sheet_add_json(ws, [
-      {}, // Linha vazia
-      { 
-          "Atividade": "TOTAIS GERAIS:", 
-          "Qtd Horas": totalHoras, 
-          "Valor Total": semValores ? "" : totalValor 
-      }
-  ], { skipHeader: true, origin: -1 }); // -1 significa "no final"
+  const totais = { "Atividade": "TOTAIS GERAIS:", "Qtd Horas": totalHoras };
+  if (!semValores) totais["Valor Total"] = totalValor;
+  const linhaTotais = dadosFormatados.length + 2;
+  XLSX.utils.sheet_add_json(ws, [totais], {
+    header: colunas, skipHeader: true, origin: { r: linhaTotais, c: 0 },
+  });
+
+  const colunaHoras = colunas.indexOf("Qtd Horas");
+  for (let linha = 1; linha <= linhaTotais; linha++) {
+    const celula = ws[XLSX.utils.encode_cell({ r: linha, c: colunaHoras })];
+    if (celula?.t === 'n') celula.z = '0.00';
+  }
 
   // 5. Gera o Arquivo
   const wb = XLSX.utils.book_new();

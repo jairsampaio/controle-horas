@@ -22,29 +22,37 @@ import {
 } from "lucide-react";
 import supabase from "../services/supabase";
 import ConfirmModal from "./ConfirmModal";
+import { formatHours } from "../utils/formatters";
+import { resolveProfileRole } from "../utils/resolveProfileRole";
+import { consultarDemandaParaLancamento, escopoDaDemanda } from "../utils/vinculoServico";
+import {
+  distribuirHorasRapidas,
+  gravarLancamentoRapido,
+  MAX_HORAS_RAPIDAS,
+} from "../utils/lancamentoRapido";
 
 // --- HELPER DE CÁLCULO DE HORAS (INPUT) ---
 const calcularDiferencaHoras = (inicio, fim) => {
   if (!inicio || !fim) return 0;
 
   try {
-    const [h1, m1] = inicio.split(":").map(Number);
-    const [h2, m2] = fim.split(":").map(Number);
+    const [h1, m1, s1 = 0] = inicio.split(":").map(Number);
+    const [h2, m2, s2 = 0] = fim.split(":").map(Number);
 
-    if (isNaN(h1) || isNaN(m1) || isNaN(h2) || isNaN(m2)) {
+    if (![h1, m1, s1, h2, m2, s2].every(Number.isFinite)) {
       return 0;
     }
 
-    const minutosInicio = h1 * 60 + m1;
-    const minutosFim = h2 * 60 + m2;
+    const segundosInicio = h1 * 3600 + m1 * 60 + s1;
+    const segundosFim = h2 * 3600 + m2 * 60 + s2;
 
-    let diffMinutos = minutosFim - minutosInicio;
+    let diffSegundos = segundosFim - segundosInicio;
 
-    if (diffMinutos < 0) {
-      diffMinutos += 24 * 60;
+    if (diffSegundos < 0) {
+      diffSegundos += 24 * 3600;
     }
 
-    return diffMinutos / 60;
+    return diffSegundos / 3600;
   } catch (e) {
     return 0;
   }
@@ -53,8 +61,11 @@ const calcularDiferencaHoras = (inicio, fim) => {
 const ServiceModal = ({
   isOpen,
   onClose,
-  onSave,
+  onSalvo,
   onDelete,
+  contexto,
+  origemDemanda,
+  demandaEditada,
   formData,
   setFormData,
   clientes,
@@ -92,10 +103,11 @@ const ServiceModal = ({
   // Lote
   const [modoLancamento, setModoLancamento] = useState("detalhado");
   const [horasTotais, setHorasTotais] = useState("");
-  const [previsaoDistribuicao, setPrevisaoDistribuicao] = useState(null);
+  const salvando = useRef(false);
 
-  const lastClientRef = useRef(null);
   const dropdownRef = useRef(null);
+  const { consultoriaId, usuarioId, podeGerenciar } = contexto;
+  const clienteAtualId = clientes.find(({ nome }) => nome === formData.cliente)?.id;
 
   // =========================================================
   // 1. INICIALIZAÇÃO
@@ -159,7 +171,6 @@ const ServiceModal = ({
     }
 
     setErroValidacao("");
-    setPrevisaoDistribuicao(null);
     setHorasTotais("");
 
     setSaldoDemanda({
@@ -170,13 +181,13 @@ const ServiceModal = ({
 
     setShowConfirmModal(false);
 
-    lastClientRef.current = null;
-
     setModoLancamento("detalhado");
 
     // Lógica de Vinculação na Edição
     if (formData.demanda_id) {
       setVincularDemanda(true);
+      const demanda = origemDemanda || demandaEditada;
+      setBuscaDemanda(demanda ? `#${demanda.codigo} - ${demanda.titulo}` : "");
     } else {
       setVincularDemanda(false);
       setBuscaDemanda("");
@@ -190,69 +201,35 @@ const ServiceModal = ({
   // =========================================================
   useEffect(() => {
     const carregarDadosAuxiliares = async () => {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
+      const consulta = supabase.from("demandas")
+        .select("id, codigo, titulo, cliente_id, status")
+        .neq("status", "Cancelada");
+      const [{ data: canais }, { data: demandas, error }] = await Promise.all([
+        supabase.from("canais").select("id, nome").eq("consultoria_id", consultoriaId).eq("ativo", true).order("nome"),
+        escopoDaDemanda(consulta, { consultoriaId, usuarioId, podeGerenciar }).order("created_at", { ascending: false }),
+      ]);
 
-      if (!user) return;
+      if (cancelado) return;
+      if (canais) setListaCanais(canais);
 
-      const { data: profile } = await supabase
-        .from("profiles")
-        .select("consultoria_id")
-        .eq("id", user.id)
-        .single();
-
-      if (profile && profile.consultoria_id) {
-        // Canais
-        const { data: canais } = await supabase
-          .from("canais")
-          .select("*")
-          .eq("consultoria_id", profile.consultoria_id)
-          .eq("ativo", true)
-          .order("nome");
-
-        if (canais) {
-          setListaCanais(canais);
-        }
-
-        // Demandas
-        const { data: demandas, error } = await supabase
-          .from("demandas")
-          .select("id, codigo, titulo, cliente_id, status")
-          .eq("consultoria_id", profile.consultoria_id)
-          .neq("status", "Cancelada")
-          .order("created_at", {
-            ascending: false,
-          });
-
-        if (error) {
-          console.error("Erro ao buscar demandas:", error);
-        }
-
-        if (demandas) {
-          setListaDemandas(demandas);
-
-          if (formData.demanda_id) {
-            const demandaSelecionada = demandas.find(
-              (item) => item.id === formData.demanda_id
-            );
-
-            if (demandaSelecionada) {
-              setBuscaDemanda(
-                `#${demandaSelecionada.codigo} - ${demandaSelecionada.titulo}`
-              );
-            }
-          }
+      if (error) console.error("Erro ao buscar demandas:", error);
+      if (demandas) {
+        setListaDemandas(demandas);
+        const demandaSelecionada = demandas.find((item) => item.id === formData.demanda_id);
+        if (demandaSelecionada) {
+          setBuscaDemanda((busca) => busca || `#${demandaSelecionada.codigo} - ${demandaSelecionada.titulo}`);
         }
       }
     };
 
+    let cancelado = false;
     if (isOpen) {
       carregarDadosAuxiliares();
     }
+    return () => { cancelado = true; };
 
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen]);
+  }, [isOpen, consultoriaId, usuarioId, podeGerenciar]);
 
   // =========================================================
   // 3. MONITOR DE DEMANDA
@@ -339,51 +316,29 @@ const ServiceModal = ({
   // 4. CARREGAR SOLICITANTES
   // =========================================================
   useEffect(() => {
-    if (!isOpen) return;
-
-    if (
-      formData.cliente === lastClientRef.current &&
-      listaSolicitantes.length > 0
-    ) {
+    if (!isOpen || !clienteAtualId) {
+      setListaSolicitantes([]);
+      setLoadingSolicitantes(false);
       return;
     }
 
-    lastClientRef.current = formData.cliente;
-
-    const carregarSolicitantes = async () => {
-      if (!formData.cliente) {
-        setListaSolicitantes([]);
-        return;
-      }
-
-      const clienteObj = clientes.find(
-        (cliente) => cliente.nome === formData.cliente
-      );
-
-      if (!clienteObj) {
-        return;
-      }
-
-      setLoadingSolicitantes(true);
-
-      const { data } = await supabase
-        .from("solicitantes")
+    let cancelado = false;
+    setLoadingSolicitantes(true);
+    setListaSolicitantes([]);
+    async function carregarSolicitantes() {
+      const { data } = await supabase.from("solicitantes")
         .select("nome")
-        .eq("cliente_id", clienteObj.id)
+        .eq("consultoria_id", consultoriaId)
+        .eq("cliente_id", clienteAtualId)
         .eq("ativo", true)
-        .order("nome", {
-          ascending: true,
-        });
-
-      if (data) {
-        setListaSolicitantes(data);
-      }
-
+        .order("nome");
+      if (cancelado) return;
+      setListaSolicitantes(data || []);
       setLoadingSolicitantes(false);
-    };
-
+    }
     carregarSolicitantes();
-  }, [formData.cliente, isOpen, clientes, listaSolicitantes.length]);
+    return () => { cancelado = true; };
+  }, [isOpen, consultoriaId, clienteAtualId]);
 
   // =========================================================
   // FECHAR DROPDOWN
@@ -510,54 +465,11 @@ const ServiceModal = ({
     setVincularDemanda(!vincularDemanda);
   };
 
-  const handleHorasTotaisChange = (e) => {
-    const val = e.target.value;
-
-    setHorasTotais(val);
-
-    setPrevisaoDistribuicao(null);
-
-    if (!val || isNaN(val)) {
-      return;
-    }
-
-    const total = parseFloat(val);
-
-    if (total <= 24) {
-      const [hI, mI] = "09:00".split(":").map(Number);
-
-      const hAdd = Math.floor(total);
-
-      const mAdd = Math.round((total % 1) * 60);
-
-      let hF = hI + hAdd;
-
-      let mF = mI + mAdd;
-
-      if (mF >= 60) {
-        hF++;
-        mF -= 60;
-      }
-
-      if (hF >= 24) {
-        hF = 23;
-      }
-
-      setFormData((prev) => ({
-        ...prev,
-        hora_inicial: "09:00",
-
-        hora_final: `${String(hF).padStart(2, "0")}:${String(mF).padStart(
-          2,
-          "0"
-        )}`,
-      }));
-    } else {
-      setPrevisaoDistribuicao(
-        `Serão gerados ${Math.ceil(total / 8)} lançamentos.`
-      );
-    }
-  };
+  const modoRapido = !isEditing && modoLancamento === "rapido";
+  const distribuicao = modoRapido ? distribuirHorasRapidas(formData.data, horasTotais) : [];
+  const horarioComSegundos = [formData.hora_inicial, formData.hora_final]
+    .some((hora) => Number(hora?.split(":")[2]) > 0);
+  const casasSaldo = modoRapido ? 2 : 1;
 
   // =========================================================
   // CÁLCULO VISUAL
@@ -569,8 +481,8 @@ const ServiceModal = ({
 
     let horasDigitando = 0;
 
-    if (modoLancamento === "rapido") {
-      horasDigitando = parseFloat(horasTotais) || 0;
+    if (modoRapido) {
+      horasDigitando = distribuicao.length ? Number(horasTotais) : 0;
     } else {
       horasDigitando = calcularDiferencaHoras(
         formData.hora_inicial,
@@ -636,277 +548,118 @@ const ServiceModal = ({
   // =========================================================
   // SALVAR EM LOTE
   // =========================================================
-  const salvarEmLote = async () => {
-    try {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
+  const contextoDaGravacao = async () => {
+    const { data, error } = await supabase.auth.getUser();
+    if (error || data?.user?.id !== usuarioId || !contexto.ativo()) {
+      throw new Error("A sessão mudou. Abra o lançamento novamente.");
+    }
 
-      const { data: profile } = await supabase
-        .from("profiles")
-        .select("consultoria_id")
-        .eq("id", user.id)
-        .single();
+    const { data: perfil, error: erroPerfil } = await supabase.from("profiles")
+      .select("consultoria_id, ativo, role, cargo, consultorias(status)")
+      .eq("id", usuarioId)
+      .single();
+    if (erroPerfil || perfil?.consultoria_id !== consultoriaId || perfil.ativo === false ||
+      perfil.consultorias?.status === "bloqueada" || !contexto.ativo()) {
+      throw new Error("A consultoria desta sessão não está disponível para gravação.");
+    }
 
-      let rest = parseFloat(horasTotais);
-
-      let dt = new Date(formData.data + "T12:00:00");
-
-      const batch = [];
-
-      while (rest > 0) {
-        if (dt.getDay() !== 0 && dt.getDay() !== 6) {
-          const hHoje = Math.min(rest, 8);
-
-          const hF = 9 + Math.floor(hHoje);
-
-          const mF = Math.round((hHoje % 1) * 60);
-
-          const srv = {
-            data: dt.toISOString().split("T")[0],
-
-            hora_inicial: "09:00",
-
-            hora_final: `${String(hF).padStart(2, "0")}:${String(mF).padStart(
-              2,
-              "0"
-            )}`,
-
-            horas: hHoje,
-
-            canal_id: limparUUID(formData.canal_id),
-
-            cliente: formData.cliente || null,
-
-            demanda_id: vincularDemanda
-              ? limparUUID(formData.demanda_id)
-              : null,
-
-            os_op_dpc: formData.os_op_dpc || null,
-
-            atividade: formData.atividade,
-
-            solicitante: formData.solicitante,
-
-            numero_nfs: formData.numero_nfs,
-
-            status: formData.status,
-
-            observacoes: formData.observacoes,
-
-            user_id: user.id,
-
-            consultoria_id: profile.consultoria_id,
-          };
-
-          // Somente usuários com permissão financeira
-          // enviam valor_hora.
-          if (canViewFinancial) {
-            srv.valor_hora = formData.valor_hora;
-          }
-
-          batch.push(srv);
-
-          rest -= hHoje;
-        }
-
-        dt.setDate(dt.getDate() + 1);
-      }
-
-      const { error } = await supabase.from("servicos_prestados").insert(batch);
-
-      if (error) {
-        throw error;
-      }
-
-      return true;
-    } catch (err) {
-      setErroValidacao("Erro lote: " + err.message);
-
-      return false;
+    const papel = resolveProfileRole(perfil);
+    const gerencia = ["admin", "dono", "super_admin", "gp"].includes(papel);
+    const financeiro = ["admin", "dono", "super_admin", "consultor"].includes(papel);
+    if (gerencia !== podeGerenciar || financeiro !== canViewFinancial) {
+      throw new Error("Suas permissões mudaram. Abra o lançamento novamente.");
     }
   };
 
-  // =========================================================
-  // SALVAR
-  // =========================================================
   const handleSubmit = async (e) => {
     e.preventDefault();
-
+    if (salvando.current) return;
     setErroValidacao("");
 
-    // Validações
     if (vincularDemanda && !formData.demanda_id) {
       setErroValidacao("Selecione uma Demanda.");
-
       return;
     }
-
     if (!formData.cliente) {
       setErroValidacao("Cliente inválido.");
-
       return;
     }
-
     if (!formData.solicitante) {
       setErroValidacao("Informe o Solicitante.");
-
+      return;
+    }
+    if (modoRapido && !distribuicao.length) {
+      setErroValidacao("Informe uma data e uma quantidade de horas válidas para ver a distribuição.");
       return;
     }
 
-    setLoading(true);
-
-    // 1. CÁLCULO DE HORAS
-    let horasSalvar = 0;
-
-    if (modoLancamento === "detalhado") {
-      horasSalvar = calcularDiferencaHoras(
-        formData.hora_inicial,
-        formData.hora_final
-      );
-    } else {
-      horasSalvar = parseFloat(horasTotais) || 0;
-    }
-
-    if (horasSalvar <= 0) {
+    const horas = calcularDiferencaHoras(formData.hora_inicial, formData.hora_final);
+    if (!modoRapido && horas <= 0) {
       setErroValidacao("O total de horas deve ser maior que zero.");
-
-      setLoading(false);
-
       return;
     }
 
-    // 2. MODO LOTE
-    if (modoLancamento === "rapido" && horasSalvar > 24) {
-      if (await salvarEmLote()) {
-        onClose();
-
-        window.location.reload();
-      }
-
-      setLoading(false);
-
-      return;
-    }
-
-    // 3. OBJETO NORMAL
-    const dadosParaSalvar = {
-      ...formData,
-
-      horas: horasSalvar,
-
-      demanda_id: vincularDemanda ? limparUUID(formData.demanda_id) : null,
-    };
-
+    salvando.current = true;
+    setLoading(true);
     try {
-      // Usuário logado
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-
-      if (!user) {
-        throw new Error("Usuário não autenticado.");
-      }
-
-      // Consultoria do usuário
-      const { data: profile, error: profileError } = await supabase
-        .from("profiles")
-        .select("consultoria_id")
-        .eq("id", user.id)
-        .single();
-
-      if (profileError) {
-        throw profileError;
-      }
-
-      if (!profile?.consultoria_id) {
-        throw new Error("Consultoria não identificada.");
-      }
-
-      // ---------------------------------------------------
-      // PRESERVAR O DONO ORIGINAL DO SERVIÇO
-      // ---------------------------------------------------
-      let ownerUserId = user.id;
-
-      if (isEditing && formData.id) {
-        const { data: servicoExistente, error: servicoExistenteError } =
-          await supabase
-            .from("servicos_prestados")
-            .select("user_id")
-            .eq("id", formData.id)
-            .single();
-
-        if (servicoExistenteError) {
-          throw servicoExistenteError;
+      await contextoDaGravacao();
+      const demandaId = vincularDemanda ? limparUUID(formData.demanda_id) : null;
+      if (origemDemanda && demandaId) {
+        const demanda = await consultarDemandaParaLancamento(supabase, demandaId, contexto);
+        if (demanda?.clientes.nome !== formData.cliente) {
+          throw new Error("A demanda ou o cliente vinculado deixou de estar disponível.");
         }
-
-        if (!servicoExistente?.user_id) {
-          throw new Error(
-            "Não foi possível identificar o consultor original deste serviço."
-          );
-        }
-
-        ownerUserId = servicoExistente.user_id;
       }
 
-      const payloadBanco = {
-        ...dadosParaSalvar,
+      let dono = usuarioId;
+      if (isEditing) {
+        let consulta = supabase.from("servicos_prestados").select("user_id")
+          .eq("id", formData.id).eq("consultoria_id", consultoriaId);
+        if (!podeGerenciar) consulta = consulta.eq("user_id", usuarioId);
+        const { data, error } = await consulta.single();
+        if (error || !data?.user_id) throw new Error("O serviço não está disponível para edição.");
+        dono = data.user_id;
+      }
 
-        // Edição mantém o dono original.
-        // Novo lançamento pertence ao usuário logado.
-        user_id: ownerUserId,
-
-        consultoria_id: profile.consultoria_id,
-
-        canal_id: limparUUID(dadosParaSalvar.canal_id),
-
-        os_op_dpc: dadosParaSalvar.os_op_dpc || null,
+      const payload = {
+        ...formData, horas, demanda_id: demandaId,
+        user_id: dono, consultoria_id: consultoriaId,
+        canal_id: limparUUID(formData.canal_id), os_op_dpc: formData.os_op_dpc || null,
       };
+      delete payload.id;
+      delete payload.valor_total;
+      if (!canViewFinancial) delete payload.valor_hora;
+      if (!contexto.ativo()) throw new Error("A sessão mudou. Abra o lançamento novamente.");
 
-      // Nunca envia ID no payload.
-      delete payloadBanco.id;
-
-      // ---------------------------------------------------
-      // GP NÃO ENVIA CAMPOS FINANCEIROS
-      // ---------------------------------------------------
-      if (!canViewFinancial) {
-        delete payloadBanco.valor_hora;
-        delete payloadBanco.valor_total;
-      }
-
-      let error;
-
-      if (isEditing && formData.id) {
-        // UPDATE
-        const { error: err } = await supabase
-          .from("servicos_prestados")
-          .update(payloadBanco)
-          .eq("id", formData.id);
-
-        error = err;
+      if (modoRapido) {
+        if (canViewFinancial) {
+          const valor = payload.valor_hora;
+          payload.valor_hora = valor == null || valor === "" ? null : Number(valor);
+          if (payload.valor_hora !== null && !Number.isFinite(payload.valor_hora)) {
+            throw new Error("Informe um valor hora válido.");
+          }
+        }
+        const lote = distribuicao.map((dia) => ({ ...payload, ...dia }));
+        if (!await gravarLancamentoRapido(supabase, lote, canViewFinancial)) {
+          throw new Error("Não foi possível confirmar a gravação. Para tentar novamente, mantenha os dados do lote.");
+        }
       } else {
-        // INSERT
-        const { error: err } = await supabase
-          .from("servicos_prestados")
-          .insert([payloadBanco]);
-
-        error = err;
+        const query = supabase.from("servicos_prestados");
+        const gravacao = isEditing
+          ? query.update(payload).eq("id", formData.id).eq("consultoria_id", consultoriaId).eq("user_id", dono)
+          : query.insert([payload]);
+        const { data, error } = await gravacao.select("id").single();
+        if (error || !data?.id) throw new Error(error?.message || "A gravação não foi confirmada.");
       }
 
-      if (error) {
-        throw error;
+      if (contexto.ativo()) {
+        onSalvo();
+        onClose();
       }
-
-      // O modal salva diretamente no Supabase.
-      // Não chamamos onSave para evitar duplicidade.
-      onClose();
-
-      window.location.reload();
-    } catch (err) {
-      console.error("Erro ao salvar:", err);
-
-      setErroValidacao("Erro: " + (err.message || "Falha ao salvar."));
+    } catch (erro) {
+      setErroValidacao(erro.message || "Não foi possível confirmar a gravação.");
     } finally {
+      salvando.current = false;
       setLoading(false);
     }
   };
@@ -960,6 +713,7 @@ const ServiceModal = ({
 
             <button
               onClick={onClose}
+              disabled={loading}
               className="hover:bg-white/20 p-2 rounded-full transition-colors"
             >
               <X size={24} />
@@ -985,6 +739,7 @@ const ServiceModal = ({
                     <button
                       type="button"
                       onClick={() => setModoLancamento("detalhado")}
+                      disabled={loading}
                       className={`px-4 py-2 text-xs font-bold rounded-lg transition-all flex items-center gap-2 ${
                         modoLancamento === "detalhado"
                           ? "bg-white dark:bg-gray-700 text-indigo-600 dark:text-white shadow-sm"
@@ -1156,7 +911,7 @@ const ServiceModal = ({
                             </span>
 
                             <span className="font-bold text-sm text-gray-800 dark:text-gray-200">
-                              {pg.consumidoTotal.toFixed(1)}h
+                              {pg.consumidoTotal.toFixed(casasSaldo)}h
                             </span>
                           </div>
 
@@ -1166,7 +921,7 @@ const ServiceModal = ({
                             </span>
 
                             <span className="font-black text-sm text-indigo-600 dark:text-indigo-400">
-                              {pg.teto.toFixed(1)}h
+                              {pg.teto.toFixed(casasSaldo)}h
                             </span>
                           </div>
 
@@ -1182,7 +937,7 @@ const ServiceModal = ({
                                   : "text-green-600"
                               }`}
                             >
-                              {pg.restante.toFixed(1)}h
+                              {pg.restante.toFixed(casasSaldo)}h
                             </span>
                           </div>
                         </div>
@@ -1205,7 +960,7 @@ const ServiceModal = ({
 
                         {pg.horasDigitando > 0 && (
                           <p className="text-[10px] text-center mt-1 text-gray-400">
-                            Incluindo +{pg.horasDigitando.toFixed(1)}h deste
+                            Incluindo +{pg.horasDigitando.toFixed(casasSaldo)}h deste
                             apontamento
                           </p>
                         )}
@@ -1316,7 +1071,7 @@ const ServiceModal = ({
                   />
                 </div>
 
-                {modoLancamento === "detalhado" ? (
+                {!modoRapido ? (
                   <>
                     <div className="space-y-1">
                       <label className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider flex items-center gap-1">
@@ -1326,6 +1081,7 @@ const ServiceModal = ({
 
                       <input
                         type="time"
+                        step={horarioComSegundos ? 1 : undefined}
                         value={formData.hora_inicial}
                         onChange={(e) =>
                           handleChange("hora_inicial", e.target.value)
@@ -1343,6 +1099,7 @@ const ServiceModal = ({
 
                       <input
                         type="time"
+                        step={horarioComSegundos ? 1 : undefined}
                         value={formData.hora_final}
                         onChange={(e) =>
                           handleChange("hora_final", e.target.value)
@@ -1354,17 +1111,19 @@ const ServiceModal = ({
                   </>
                 ) : (
                   <div className="col-span-2 space-y-1">
-                    <label className="text-xs font-bold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider flex items-center gap-1">
+                    <label htmlFor="horas-rapidas" className="text-xs font-bold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider flex items-center gap-1">
                       <Clock size={12} />
                       Qtd. Horas Totais
                     </label>
 
                     <input
+                      id="horas-rapidas"
                       type="number"
-                      step="0.5"
-                      min="0"
+                      step="0.01"
+                      min="0.01"
+                      max={MAX_HORAS_RAPIDAS}
                       value={horasTotais}
-                      onChange={handleHorasTotaisChange}
+                      onChange={(e) => setHorasTotais(e.target.value)}
                       className="w-full border-2 border-indigo-100 rounded-xl px-3 py-2.5 outline-none focus:ring-2 focus:ring-indigo-500 bg-white dark:bg-gray-900 text-gray-900 dark:text-white font-bold"
                       placeholder="Ex: 8"
                       required
@@ -1373,13 +1132,21 @@ const ServiceModal = ({
                 )}
               </div>
 
-              {previsaoDistribuicao && (
+              {distribuicao.length > 0 && (
                 <div className="bg-blue-50 dark:bg-blue-900/20 p-3 rounded-lg border border-blue-100 dark:border-blue-800 flex gap-3 items-start">
                   <Info className="text-blue-600 mt-0.5 shrink-0" size={18} />
-
-                  <p className="text-sm text-blue-700 dark:text-blue-300">
-                    {previsaoDistribuicao}
-                  </p>
+                  <div className="text-sm text-blue-700 dark:text-blue-300">
+                    <p className="font-semibold">Distribuição em dias úteis</p>
+                    <ul className="mt-1 max-h-36 overflow-y-auto">
+                      {distribuicao.map((dia) => (
+                        <li key={dia.data}>
+                          {dia.data.split("-").reverse().join("/")}{" · "}
+                          {dia.hora_inicial.slice(0, 5)} às {dia.hora_final.replace(/:00$/, "")}{" · "}
+                          {formatHours(dia.horas)}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
                 </div>
               )}
 
@@ -1418,6 +1185,9 @@ const ServiceModal = ({
                     >
                       <option value="">-- Direto --</option>
 
+                      {origemDemanda?.canais && !listaCanais.some(({ id }) => id === origemDemanda.canal_id) && (
+                        <option value={origemDemanda.canal_id}>{origemDemanda.canais.nome}</option>
+                      )}
                       {listaCanais.map((canal) => (
                         <option key={canal.id} value={canal.id}>
                           {canal.nome}
@@ -1522,6 +1292,7 @@ const ServiceModal = ({
                   <button
                     type="button"
                     onClick={onClose}
+                    disabled={loading}
                     className="px-5 py-2.5 text-sm text-gray-700 dark:text-gray-300 bg-gray-100 dark:bg-gray-700 rounded-xl hover:bg-gray-200 dark:hover:bg-gray-600 transition-colors font-bold flex items-center gap-2"
                   >
                     Cancelar
@@ -1529,7 +1300,7 @@ const ServiceModal = ({
 
                   <button
                     type="submit"
-                    disabled={loading}
+                    disabled={loading || (modoRapido && !distribuicao.length)}
                     className={`px-6 py-2.5 text-sm text-white rounded-xl shadow-lg transition-all transform active:scale-95 flex items-center gap-2 font-bold ${buttonColor}`}
                   >
                     {loading ? (
@@ -1537,7 +1308,7 @@ const ServiceModal = ({
                     ) : (
                       <>
                         <Save size={18} />
-                        Salvar
+                        {modoRapido ? "Confirmar lançamento" : "Salvar"}
                       </>
                     )}
                   </button>

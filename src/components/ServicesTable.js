@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useEffect, useRef } from "react";
 import {
   Edit2,
   Trash2,
@@ -6,17 +6,11 @@ import {
   ArrowUp,
   ArrowDown,
   Building2,
-  Filter,
-  Check,
-  X,
-  Search,
   Copy,
   Clock,
 } from "lucide-react";
 
 import { formatCurrency, formatHours } from "../utils/formatters";
-
-import supabase from "../services/supabase";
 
 const ServicesTable = ({
   servicos,
@@ -26,8 +20,6 @@ const ServicesTable = ({
   onDuplicate,
   onSort,
   sortConfig,
-  filtrosConsultores,
-  setFiltrosConsultores,
 
   // Neste componente, isAdmin significa:
   // pode visualizar/gerenciar a operação da equipe.
@@ -41,11 +33,6 @@ const ServicesTable = ({
   selectedIds = [],
   setSelectedIds,
 }) => {
-  const [consultores, setConsultores] = useState([]);
-  const [isDropdownOpen, setIsDropdownOpen] = useState(false);
-  const [searchTerm, setSearchTerm] = useState("");
-
-  const dropdownRef = useRef(null);
   const headerCheckboxRef = useRef(null);
 
   // =========================================================
@@ -89,93 +76,6 @@ const ServicesTable = ({
       headerCheckboxRef.current.indeterminate = isIndeterminate;
     }
   }, [isIndeterminate]);
-
-  // =========================================================
-  // FECHAR DROPDOWN AO CLICAR FORA
-  // =========================================================
-
-  useEffect(() => {
-    function handleClickOutside(event) {
-      if (dropdownRef.current && !dropdownRef.current.contains(event.target)) {
-        setIsDropdownOpen(false);
-        setSearchTerm("");
-      }
-    }
-
-    document.addEventListener("mousedown", handleClickOutside);
-
-    return () => {
-      document.removeEventListener("mousedown", handleClickOutside);
-    };
-  }, []);
-
-  // =========================================================
-  // CARREGAR CONSULTORES
-  // ADMIN E GP PODEM FILTRAR A EQUIPE
-  // =========================================================
-
-  useEffect(() => {
-    const carregarConsultores = async () => {
-      if (!isAdmin) {
-        return;
-      }
-
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-
-      if (!user) {
-        return;
-      }
-
-      const { data: profile } = await supabase
-        .from("profiles")
-        .select("consultoria_id")
-        .eq("id", user.id)
-        .single();
-
-      if (!profile) {
-        return;
-      }
-
-      // Importante:
-      // Não carregamos valor_hora ou dados financeiros aqui.
-      const { data: listaConsultores } = await supabase
-        .from("profiles")
-        .select("id, nome, email")
-        .eq("consultoria_id", profile.consultoria_id)
-        .eq("ativo", true)
-        .order("nome", {
-          ascending: true,
-        });
-
-      setConsultores(listaConsultores || []);
-    };
-
-    carregarConsultores();
-  }, [isAdmin]);
-
-  // =========================================================
-  // FILTRO DE CONSULTORES
-  // =========================================================
-
-  const consultoresVisiveis = consultores.filter((consultor) => {
-    const nomeBusca = consultor.nome || consultor.email || "";
-
-    return nomeBusca.toLowerCase().includes(searchTerm.toLowerCase());
-  });
-
-  const toggleConsultor = (id) => {
-    setFiltrosConsultores((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
-  };
-
-  const limparFiltros = (e) => {
-    e.stopPropagation();
-
-    setFiltrosConsultores([]);
-  };
 
   // =========================================================
   // HELPERS
@@ -228,7 +128,7 @@ const ServicesTable = ({
   // SEM DADOS
   // =========================================================
 
-  if (servicos.length === 0 && filtrosConsultores.length === 0) {
+  if (servicos.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-16 text-center bg-white dark:bg-gray-800 rounded-2xl border border-gray-100 dark:border-gray-700 shadow-sm">
         <div className="bg-indigo-50 dark:bg-indigo-900/20 p-4 rounded-full mb-4 animate-pulse">
@@ -248,136 +148,6 @@ const ServicesTable = ({
 
   return (
     <>
-      {/* =================================================== */}
-      {/* FILTRO DE CONSULTOR - ADMIN E GP */}
-      {/* =================================================== */}
-
-      {isAdmin && (
-        <div className="mb-6 bg-white dark:bg-gray-800 p-4 rounded-xl border border-gray-100 dark:border-gray-700 shadow-sm flex items-center gap-3">
-          <div className="p-2 bg-indigo-50 dark:bg-indigo-900/20 rounded-lg text-indigo-600 dark:text-indigo-400">
-            <Filter size={20} />
-          </div>
-
-          <div className="flex-1">
-            <label className="block text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase mb-1">
-              Filtrar por Consultor
-            </label>
-
-            <div className="relative" ref={dropdownRef}>
-              <button
-                onClick={() => setIsDropdownOpen(!isDropdownOpen)}
-                className="w-full md:w-72 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-700 text-gray-900 dark:text-gray-100 text-sm rounded-lg focus:ring-indigo-500 focus:border-indigo-500 p-2.5 text-left flex justify-between items-center group"
-              >
-                <span className="truncate pr-2">
-                  {filtrosConsultores.length === 0
-                    ? "Todos os Consultores"
-                    : `${filtrosConsultores.length} selecionado(s)`}
-                </span>
-
-                {filtrosConsultores.length > 0 ? (
-                  <div
-                    onClick={limparFiltros}
-                    className="p-1 rounded-full hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-500 hover:text-red-500 transition-colors"
-                    title="Limpar seleção"
-                  >
-                    <X size={14} />
-                  </div>
-                ) : (
-                  <ArrowDown
-                    size={14}
-                    className={`transition-transform text-gray-500 ${
-                      isDropdownOpen ? "rotate-180" : ""
-                    }`}
-                  />
-                )}
-              </button>
-
-              {isDropdownOpen && (
-                <div className="absolute z-20 w-full md:w-72 mt-1 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-xl overflow-hidden animate-in fade-in zoom-in-95 duration-100">
-                  <div className="p-2 border-b border-gray-100 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50">
-                    <div className="relative">
-                      <Search
-                        size={14}
-                        className="absolute left-2.5 top-2.5 text-gray-400"
-                      />
-
-                      <input
-                        type="text"
-                        placeholder="Buscar consultor..."
-                        value={searchTerm}
-                        onChange={(e) => setSearchTerm(e.target.value)}
-                        className="w-full pl-8 pr-3 py-1.5 text-sm bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-md focus:ring-1 focus:ring-indigo-500 focus:outline-none"
-                        autoFocus
-                      />
-                    </div>
-                  </div>
-
-                  <div className="max-h-60 overflow-y-auto custom-scrollbar">
-                    {consultoresVisiveis.length === 0 ? (
-                      <div className="p-4 text-center text-xs text-gray-400">
-                        Nenhum consultor encontrado.
-                      </div>
-                    ) : (
-                      consultoresVisiveis.map((consultor) => {
-                        const isSelected = filtrosConsultores.includes(
-                          consultor.id
-                        );
-
-                        return (
-                          <div
-                            key={consultor.id}
-                            onClick={() => toggleConsultor(consultor.id)}
-                            className={`flex items-center p-3 cursor-pointer transition-colors border-l-4 ${
-                              isSelected
-                                ? "bg-indigo-50 dark:bg-indigo-900/20 border-indigo-500"
-                                : "hover:bg-gray-50 dark:hover:bg-gray-700 border-transparent"
-                            }`}
-                          >
-                            <div
-                              className={`w-4 h-4 rounded border flex items-center justify-center mr-3 flex-shrink-0 ${
-                                isSelected
-                                  ? "bg-indigo-600 border-indigo-600 text-white"
-                                  : "border-gray-300 dark:border-gray-600"
-                              }`}
-                            >
-                              {isSelected && (
-                                <Check size={12} strokeWidth={3} />
-                              )}
-                            </div>
-
-                            <div className="flex flex-col truncate">
-                              <span
-                                className={`text-sm truncate ${
-                                  isSelected
-                                    ? "font-semibold text-indigo-700 dark:text-indigo-300"
-                                    : "text-gray-700 dark:text-gray-200"
-                                }`}
-                              >
-                                {consultor.nome || consultor.email}
-                              </span>
-                            </div>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-
-                  <div className="bg-gray-50 dark:bg-gray-900/50 p-2 text-xs text-center text-gray-400 border-t border-gray-100 dark:border-gray-700">
-                    {filtrosConsultores.length} selecionado(s)
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {filtrosConsultores.length > 0 && (
-            <div className="hidden md:block text-sm text-indigo-600 dark:text-indigo-400 font-medium animate-pulse">
-              Exibindo resultados filtrados
-            </div>
-          )}
-        </div>
-      )}
-
       {/* =================================================== */}
       {/* MOBILE */}
       {/* =================================================== */}
@@ -501,13 +271,13 @@ const ServicesTable = ({
                 </div>
 
                 <div className="flex gap-2">
-                  {isAdmin && (
+                  {onDuplicate && (
                     <button
+                      type="button"
                       onClick={() => onDuplicate(servico)}
-                      className="p-2 text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-900/20 rounded-lg"
-                      title="Duplicar"
+                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 px-2 py-1 text-xs font-semibold text-indigo-600 dark:bg-indigo-900/20 dark:text-indigo-400"
                     >
-                      <Copy size={16} />
+                      <Copy size={14} /> Duplicar
                     </button>
                   )}
 
@@ -760,17 +530,18 @@ const ServicesTable = ({
 
                     {/* AÇÕES */}
                     <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
-                      <div className="flex justify-end gap-3 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
-                        {isAdmin && (
+                      <div className="flex items-center justify-end gap-2">
+                        {onDuplicate && (
                           <button
+                            type="button"
                             onClick={() => onDuplicate(servico)}
-                            className="text-gray-400 dark:text-gray-500 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors p-1 hover:bg-indigo-50 dark:hover:bg-indigo-900/20 rounded"
-                            title="Duplicar"
+                            className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-semibold text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-900/20"
                           >
-                            <Copy size={18} />
+                            <Copy size={14} /> Duplicar
                           </button>
                         )}
 
+                        <div className="flex gap-2 opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100">
                         <button
                           onClick={() => onEdit(servico)}
                           className="text-gray-400 dark:text-gray-500 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors p-1 hover:bg-indigo-50 dark:hover:bg-indigo-900/20 rounded"
@@ -786,6 +557,7 @@ const ServicesTable = ({
                         >
                           <Trash2 size={18} />
                         </button>
+                        </div>
                       </div>
                     </td>
                   </tr>

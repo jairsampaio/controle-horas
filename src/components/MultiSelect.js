@@ -21,18 +21,14 @@ const MultiSelect = ({ options = [], selected = [], onChange, placeholder = "Sel
 
   // Foca no input de busca sempre que abrir o menu
   useEffect(() => {
-    if (isOpen && inputRef.current) {
-        // Pequeno delay para garantir que a renderização ocorreu
-        setTimeout(() => {
-            inputRef.current.focus();
-        }, 50);
-    }
+    if (isOpen) inputRef.current?.focus();
   }, [isOpen]);
 
   // Filtra as opções baseado no texto digitado
-  const filteredOptions = options.filter(option => 
-    option.toLowerCase().includes(searchTerm.toLowerCase())
-  );
+  const opcoes = options.map((option) => typeof option === 'string'
+    ? { value: option, label: option } : option);
+  const filteredOptions = opcoes.filter(({ label }) =>
+    label.toLowerCase().includes(searchTerm.toLowerCase()));
 
   const toggleOption = (value) => {
     if (selected.includes(value)) {
@@ -49,20 +45,21 @@ const MultiSelect = ({ options = [], selected = [], onChange, placeholder = "Sel
 
   // Selecionar todos que aparecem na busca atual
   const handleSelectAllFiltered = () => {
-    const newSelected = [...new Set([...selected, ...filteredOptions])];
+    const newSelected = [...new Set([...selected, ...filteredOptions.map(({ value }) => value)])];
     onChange(newSelected);
   };
 
   // Remover da seleção apenas os que aparecem na busca atual
   const handleClearFiltered = () => {
-    const newSelected = selected.filter(item => !filteredOptions.includes(item));
+    const visiveis = new Set(filteredOptions.map(({ value }) => value));
+    const newSelected = selected.filter((item) => !visiveis.has(item));
     onChange(newSelected);
   };
 
   // Texto do botão principal
   const getButtonText = () => {
     if (selected.length === 0) return placeholder;
-    if (selected.length === 1) return selected[0]; 
+    if (selected.length === 1) return opcoes.find(({ value }) => value === selected[0])?.label || placeholder;
     return `${selected.length} selecionados`;
   };
 
@@ -139,12 +136,12 @@ const MultiSelect = ({ options = [], selected = [], onChange, placeholder = "Sel
                 Nenhum resultado encontrado.
               </div>
             ) : (
-              filteredOptions.map((option) => {
-                const isSelected = selected.includes(option);
+              filteredOptions.map(({ value, label }) => {
+                const isSelected = selected.includes(value);
                 return (
                   <div 
-                    key={option} 
-                    onClick={() => toggleOption(option)}
+                    key={value}
+                    onClick={() => toggleOption(value)}
                     className={`px-3 py-2 text-sm cursor-pointer flex items-center gap-2 transition-colors border-b border-gray-50 dark:border-gray-700/50 last:border-0
                     ${isSelected 
                       ? 'bg-indigo-50 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-300 font-medium' 
@@ -156,7 +153,7 @@ const MultiSelect = ({ options = [], selected = [], onChange, placeholder = "Sel
                         : 'border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900'}`}>
                       {isSelected && <Check size={12} className="text-white" />}
                     </div>
-                    <span className="truncate">{option}</span>
+                    <span className="truncate">{label}</span>
                   </div>
                 );
               })

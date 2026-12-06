@@ -8,6 +8,7 @@ import {
   Loader2,
   FileCheck,
   AlertCircle,
+  Copy,
 } from "lucide-react";
 
 import { formatHours } from "../utils/formatters";
@@ -15,6 +16,7 @@ import { formatHours } from "../utils/formatters";
 const ServicesKanban = ({
   servicos = [],
   onEditService,
+  onDuplicate,
   onStatusChange,
   canViewFinancial = true,
 }) => {
@@ -238,6 +240,18 @@ const ServicesKanban = ({
                       </span>
                     )}
                   </div>
+                  {onDuplicate && (
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onDuplicate(service);
+                      }}
+                      className="mt-2 inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-semibold text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-900/20"
+                    >
+                      <Copy size={14} /> Duplicar
+                    </button>
+                  )}
                 </div>
               ))}
 

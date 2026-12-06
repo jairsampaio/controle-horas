@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { useEffect, useState, useMemo } from "react";
 import {
   BarChart,
   Bar,
@@ -26,12 +26,15 @@ import {
   Timer,
   CheckCircle,
   FileCheck,
+  ArrowRight,
 } from "lucide-react";
 
 import StatusCard from "./StatusCard";
+import { correspondeFiltro, manterOpcoesDisponiveis } from "../utils/filtrosCascata";
 import MultiSelect from "./MultiSelect";
 
 import { formatCurrency, formatHoursInt } from "../utils/formatters";
+import { dataNoPeriodo, periodoDoDashboard } from "../utils/periodoServicos";
 
 const COLORS = ["#4F46E5", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6"];
 
@@ -40,6 +43,7 @@ const Dashboard = ({
   clientes = [],
   userRole,
   canViewFinancial = true,
+  onAbrirServicos,
 }) => {
   const isAdmin = ["admin", "dono", "super_admin", "gestor"].includes(userRole);
 
@@ -54,7 +58,21 @@ const Dashboard = ({
 
   const [filtroClientes, setFiltroClientes] = useState([]);
 
-  const [filtroConsultores, setFiltroConsultores] = useState([]);
+  const [consultoresSelecionados, setFiltroConsultores] = useState([]);
+  const opcoesConsultores = useMemo(() => {
+    const encontrados = new Map();
+    for (const servico of servicos) {
+      if (servico.user_id && servico.profiles?.nome && correspondeFiltro(filtroClientes, servico.cliente)) {
+        encontrados.set(servico.user_id, { value: servico.user_id, label: servico.profiles.nome });
+      }
+    }
+    return [...encontrados.values()].sort((a, b) => a.label.localeCompare(b.label, "pt-BR"));
+  }, [servicos, filtroClientes]);
+  const filtroConsultores = manterOpcoesDisponiveis(consultoresSelecionados, opcoesConsultores.map(({ value }) => value));
+
+  useEffect(() => {
+    if (filtroConsultores !== consultoresSelecionados) setFiltroConsultores(filtroConsultores);
+  }, [filtroConsultores, consultoresSelecionados]);
 
   // =========================================================
   // STATUS
@@ -96,50 +114,14 @@ const Dashboard = ({
     },
   };
 
-  // =========================================================
-  // PERÍODO
-  // =========================================================
-  const getDateRange = (tipo) => {
-    const inicio = new Date();
-
-    const fim = new Date();
-
-    if (tipo === "mes_atual") {
-      inicio.setDate(1);
-    } else if (tipo === "mes_anterior") {
-      inicio.setMonth(inicio.getMonth() - 1);
-
-      inicio.setDate(1);
-
-      fim.setDate(0);
-    } else if (tipo === "ano_atual") {
-      inicio.setMonth(0, 1);
-    } else {
-      return null;
-    }
-
-    inicio.setHours(0, 0, 0, 0);
-
-    fim.setHours(23, 59, 59, 999);
-
-    return {
-      inicio,
-      fim,
-    };
-  };
+  const recorte = useMemo(() => periodoDoDashboard(periodo), [periodo]);
 
   // =========================================================
   // DADOS FILTRADOS
   // =========================================================
   const dadosFiltrados = useMemo(() => {
-    const range = getDateRange(periodo);
-
     return servicos.filter((servico) => {
-      const dataServico = new Date(servico.data + "T00:00:00");
-
-      if (range && (dataServico < range.inicio || dataServico > range.fim)) {
-        return false;
-      }
+      if (!dataNoPeriodo(servico.data, recorte)) return false;
 
       if (
         filtroClientes.length > 0 &&
@@ -149,9 +131,7 @@ const Dashboard = ({
       }
 
       if (canManageOperation && filtroConsultores.length > 0) {
-        const nomeConsultor = servico.profiles?.nome || "N/A";
-
-        if (!filtroConsultores.includes(nomeConsultor)) {
+        if (!filtroConsultores.includes(servico.user_id)) {
           return false;
         }
       }
@@ -160,7 +140,7 @@ const Dashboard = ({
     });
   }, [
     servicos,
-    periodo,
+    recorte,
     filtroClientes,
     filtroConsultores,
     canManageOperation,
@@ -430,14 +410,6 @@ const Dashboard = ({
   // =========================================================
   // OPÇÕES DE FILTRO
   // =========================================================
-  const opcoesConsultores = useMemo(() => {
-    const nomes = servicos
-      .map((servico) => servico.profiles?.nome)
-      .filter(Boolean);
-
-    return [...new Set(nomes)].sort();
-  }, [servicos]);
-
   const opcoesClientes = useMemo(() => {
     const nomes = clientes.map((cliente) => cliente.nome).filter(Boolean);
 
@@ -547,6 +519,17 @@ const Dashboard = ({
               <X size={18} />
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => onAbrirServicos({
+              clientes: filtroClientes,
+              consultores: canManageOperation ? filtroConsultores : [],
+              ...recorte,
+            })}
+            className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg border border-indigo-200 px-3 py-2 text-sm font-bold text-indigo-700 hover:bg-indigo-50 dark:border-indigo-800 dark:text-indigo-300 dark:hover:bg-indigo-900/30"
+          >
+            Ver serviços <ArrowRight size={16} />
+          </button>
         </div>
       </div>
 

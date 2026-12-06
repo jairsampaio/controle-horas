@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 
 import {
   FileText,
@@ -16,7 +16,8 @@ import {
 
 import supabase from "../services/supabase";
 
-import { formatCurrency, formatHoursInt } from "../utils/formatters";
+import { formatCurrency, formatHours } from "../utils/formatters";
+import { filtrarDemandasPorCanal, restringirPorVinculo } from "../utils/filtrosCascata";
 
 import * as XLSX from "xlsx";
 import jsPDF from "jspdf";
@@ -24,7 +25,7 @@ import autoTable from "jspdf-autotable";
 
 import ErrorState from "./ErrorState";
 
-const Reports = () => {
+const Reports = ({ demandasDaConsultoria }) => {
   // =========================================================
   // ACESSO
   // =========================================================
@@ -52,7 +53,19 @@ const Reports = () => {
 
   const [canalSelecionado, setCanalSelecionado] = useState("todos");
 
-  const [clienteSelecionado, setClienteSelecionado] = useState("todos");
+  const [clienteEscolhido, setClienteSelecionado] = useState("todos");
+  const clientesDisponiveis = useMemo(() => {
+    if (canalSelecionado === "todos") return clientes;
+    const canal = canalSelecionado === "direto" ? "sem-canal" : canalSelecionado;
+    const demandas = demandasDaConsultoria.filter((item) => item.consultoria_id === consultoriaId);
+    return restringirPorVinculo(clientes, filtrarDemandasPorCanal(demandas, [canal]), (item) => item.cliente_id);
+  }, [canalSelecionado, clientes, demandasDaConsultoria, consultoriaId]);
+  const clienteSelecionado = clientesDisponiveis.some(({ id }) => id === clienteEscolhido)
+    ? clienteEscolhido : "todos";
+
+  useEffect(() => {
+    if (auxLoaded && clienteSelecionado !== clienteEscolhido) setClienteSelecionado(clienteSelecionado);
+  }, [auxLoaded, clienteSelecionado, clienteEscolhido]);
 
   // Dados
   const [dados, setDados] = useState([]);
@@ -486,6 +499,11 @@ const Reports = () => {
       }))
     );
 
+    dados.forEach((_, index) => {
+      ws[`E${index + 2}`].z = "0.00";
+      ws[`F${index + 2}`].z = "0.00";
+    });
+
     const wb = XLSX.utils.book_new();
 
     XLSX.utils.book_append_sheet(wb, ws, "Resultado_Financeiro");
@@ -549,9 +567,9 @@ const Reports = () => {
       row.demanda,
       row.canal,
 
-      formatHoursInt(row.horasVendidas),
+      formatHours(row.horasVendidas),
 
-      formatHoursInt(row.horasCusto),
+      formatHours(row.horasCusto),
 
       formatCurrency(row.valorVenda),
 
@@ -742,7 +760,7 @@ const Reports = () => {
         row.os_op_dpc || "-",
         row.demanda,
 
-        formatHoursInt(row.horasVendidas),
+        formatHours(row.horasVendidas),
 
         formatCurrency(vlrUnit),
 
@@ -812,7 +830,7 @@ const Reports = () => {
     doc.setFont("helvetica", "bold");
 
     doc.text(
-      `Total de Horas: ${formatHoursInt(resumo.horasVendidas)}`,
+      `Total de Horas: ${formatHours(resumo.horasVendidas)}`,
       280,
       finalY,
       {
@@ -1026,7 +1044,7 @@ const Reports = () => {
             >
               <option value="todos">Todos os Clientes</option>
 
-              {clientes.map((cliente) => (
+              {clientesDisponiveis.map((cliente) => (
                 <option key={cliente.id} value={cliente.id}>
                   {cliente.nome}
                 </option>
@@ -1064,7 +1082,7 @@ const Reports = () => {
 
               <p className="text-xs text-gray-400 mt-2 flex items-center gap-1">
                 <Clock size={12} />
-                {formatHoursInt(resumo.horasVendidas)}h vendidas
+                {formatHours(resumo.horasVendidas)} vendidas
               </p>
             </div>
 
@@ -1084,7 +1102,7 @@ const Reports = () => {
 
               <p className="text-xs text-gray-400 mt-2 flex items-center gap-1">
                 <Clock size={12} />
-                {formatHoursInt(resumo.horasCusto)}h de repasse
+                {formatHours(resumo.horasCusto)} de repasse
               </p>
             </div>
 
@@ -1117,7 +1135,7 @@ const Reports = () => {
                 <span className="text-gray-500 font-bold">HORAS VENDIDAS</span>
 
                 <span className="text-indigo-600 font-bold">
-                  {formatHoursInt(resumo.horasVendidas)}
+                  {formatHours(resumo.horasVendidas)}
                 </span>
               </div>
 
@@ -1134,7 +1152,7 @@ const Reports = () => {
                 <span className="text-gray-500 font-bold">HORAS CUSTO</span>
 
                 <span className="text-red-500 font-bold">
-                  {formatHoursInt(resumo.horasCusto)}
+                  {formatHours(resumo.horasCusto)}
                 </span>
               </div>
 
@@ -1239,11 +1257,11 @@ const Reports = () => {
                         </td>
 
                         <td className="px-6 py-4 text-center font-bold text-indigo-600">
-                          {formatHoursInt(row.horasVendidas)}
+                          {formatHours(row.horasVendidas)}
                         </td>
 
                         <td className="px-6 py-4 text-center text-gray-500">
-                          {formatHoursInt(row.horasCusto)}
+                          {formatHours(row.horasCusto)}
                         </td>
 
                         <td className="px-6 py-4 text-right font-bold text-green-600">

@@ -1,5 +1,6 @@
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import { jsPDF } from 'jspdf';
+import { autoTable } from 'jspdf-autotable';
+import { formatHours, formatNumber } from './formatters.js';
 
 // Helper simples para moeda
 const formatCurrency = (value) => {
@@ -7,7 +8,7 @@ const formatCurrency = (value) => {
 };
 
 // ADICIONADO O PARÂMETRO 'semValores' AQUI
-const gerarRelatorioPDF = (servicos, filtros, nomeConsultor, semValores = false) => {
+const gerarRelatorioPDF = (servicos, _filtros, nomeConsultor, semValores = false) => {
   // 'l' = landscape (paisagem), 'mm' = milímetros, 'a4' = formato
   const doc = new jsPDF('l', 'mm', 'a4');
 
@@ -39,13 +40,15 @@ const gerarRelatorioPDF = (servicos, filtros, nomeConsultor, semValores = false)
   doc.setFontSize(10);
   doc.setTextColor(80, 80, 80);
 
-  const dataInicial = filtros.dataInicio ? new Date(filtros.dataInicio).toLocaleDateString('pt-BR') : 'Início';
-  const dataFinal = filtros.dataFim ? new Date(filtros.dataFim).toLocaleDateString('pt-BR') : 'Hoje';
+  const datas = servicos.map(({ data }) => data?.split('T')[0])
+    .filter((data) => /^\d{4}-\d{2}-\d{2}$/.test(data)).sort();
+  const formatarData = (data) => data?.split('-').reverse().join('/') || '-';
+  const periodo = datas.length ? `${formatarData(datas[0])} até ${formatarData(datas.at(-1))}` : '-';
+  doc.text(`Período: ${periodo}`, 14, 42);
   
-  doc.text(`Período: ${dataInicial} até ${dataFinal}`, 14, 42);
-  
-  if (filtros.cliente && filtros.cliente.length > 0) {
-    const clientesTexto = filtros.cliente.join(', ');
+  const clientes = [...new Set(servicos.map(({ cliente }) => cliente).filter(Boolean))];
+  if (clientes.length) {
+    const clientesTexto = clientes.join(', ');
     // Truncar texto se for muito longo
     const textoFinal = clientesTexto.length > 90 ? clientesTexto.substring(0, 90) + '...' : clientesTexto;
     doc.text(`Cliente(s): ${textoFinal}`, 14, 48);
@@ -92,7 +95,7 @@ const gerarRelatorioPDF = (servicos, filtros, nomeConsultor, semValores = false)
     totalValor += valor;
 
     // Ajuste de fuso horário simples
-    const dataFormatada = servico.data ? servico.data.split('T')[0].split('-').reverse().join('/') : '-';
+    const dataFormatada = formatarData(servico.data?.split('T')[0]);
 
     // MUDANÇA: Montagem dinâmica da linha
     const rowData = [
@@ -101,7 +104,7 @@ const gerarRelatorioPDF = (servicos, filtros, nomeConsultor, semValores = false)
       servico.os_op_dpc || '-', 
       servico.atividade || '',
       servico.solicitante || '-',
-      horas.toFixed(2)
+      formatNumber(horas)
     ];
 
     if (!semValores) {
@@ -195,7 +198,7 @@ const gerarRelatorioPDF = (servicos, filtros, nomeConsultor, semValores = false)
   doc.setFontSize(12);
   doc.setTextColor(0, 0, 0);
   doc.setFont('helvetica', 'bold');
-  doc.text(`${totalHoras.toFixed(2)}h`, 280, finalY + 8, { align: 'right' });
+  doc.text(formatHours(totalHoras), 280, finalY + 8, { align: 'right' });
   
   // MUDANÇA: Só escreve o valor se não for o modo sem valores
   if (!semValores) {

@@ -1,7 +1,9 @@
 /* eslint-disable no-restricted-globals */
 import gerarRelatorioPDF from "./utils/gerarRelatorioPDF";
+import { resolveProfileRole } from "./utils/resolveProfileRole";
 import gerarRelatorioExcel from "./utils/gerarRelatorioExcel";
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import { atualizarStatusSelecionados, obterServicosSelecionados, prepararEnvioRelatorio } from "./utils/selecaoServicos";
+import React, { useState, useEffect, useCallback, useLayoutEffect, useMemo, useRef } from "react";
 import {
   Plus,
   Filter,
@@ -47,34 +49,162 @@ import DemandList from "./components/DemandList";
 import TeamCalendar from "./components/TeamCalendar";
 import Reports from "./components/Reports";
 
-import { formatHoursInt, formatCurrency } from "./utils/formatters";
+import { formatHours, formatCurrency } from "./utils/formatters";
+import { resolverFiltrosServicos } from "./utils/filtrosCascata";
+import { dataLocal, dataNoPeriodo } from "./utils/periodoServicos";
+import { consultarDemandaParaLancamento } from "./utils/vinculoServico";
+import { prepararDuplicacaoServico } from "./utils/duplicarServico";
+
+const CHAVE_ESTADO_CONTEXTO = "consultflow:estado-da-sessao";
+const FILTROS_SERVICOS_VAZIOS = {
+  canal: [], cliente: [], status: [], demanda: [], dataInicio: "", dataFim: "", solicitantes: [], consultor: [],
+};
+const identificarContexto = (perfil) =>
+  `${perfil.id}:${perfil.consultoria_id}:${resolveProfileRole(perfil)}`;
+
+const bloqueioDoPerfil = (perfil) => {
+  if (perfil.ativo === false) return "usuario_bloqueado";
+  if (perfil.consultorias?.status === "bloqueada") return "consultoria_bloqueada";
+  return null;
+};
 
 const App = () => {
+  const [session, setSession] = useState(undefined);
+  const [perfil, setPerfil] = useState(null);
+  const [revisaoPerfil, setRevisaoPerfil] = useState(0);
+  const usuarioAtual = useRef(undefined);
+  const perfilAtual = useRef(null);
+  const consultaPerfil = useRef(0);
+  const geracaoContexto = useRef(0);
+  const usuarioId = session?.user?.id;
+
+  useEffect(() => {
+    try {
+      localStorage.removeItem("filtrosConsultFlow");
+      localStorage.removeItem("lastActiveTab");
+    } catch {
+      // A sessão funciona mesmo sem armazenamento do navegador.
+    }
+    const { data } = supabase.auth.onAuthStateChange((evento, novaSessao) => {
+      const novoUsuario = novaSessao?.user?.id;
+      if (usuarioAtual.current !== novoUsuario || !novoUsuario) {
+        if (usuarioAtual.current !== undefined || !novoUsuario) {
+          try {
+            sessionStorage.removeItem(CHAVE_ESTADO_CONTEXTO);
+          } catch {
+            // O estado em memória é descartado ao desmontar a área autenticada.
+          }
+        }
+        usuarioAtual.current = novoUsuario;
+        perfilAtual.current = null;
+        consultaPerfil.current += 1;
+        geracaoContexto.current += 1;
+        setPerfil(null);
+      }
+      if (evento === "SIGNED_IN") setRevisaoPerfil((anterior) => anterior + 1);
+      setSession((anterior) => anterior !== undefined && anterior?.access_token === novaSessao?.access_token
+        ? anterior : novaSessao);
+    });
+    return () => data.subscription.unsubscribe();
+  }, []);
+
+  const atualizarPerfil = useCallback(async () => {
+    if (!usuarioId || usuarioAtual.current !== usuarioId) return null;
+    const consulta = ++consultaPerfil.current;
+    const { data, error } = await supabase.from("profiles")
+      .select("*, consultorias(id, status)")
+      .eq("id", usuarioId)
+      .single();
+    if (consulta !== consultaPerfil.current || usuarioAtual.current !== usuarioId) return null;
+
+    const perfilConsultado = !error && data?.id === usuarioId ? data : null;
+    const anterior = perfilAtual.current;
+    if (anterior && (!perfilConsultado || identificarContexto(anterior) !== identificarContexto(perfilConsultado) ||
+      bloqueioDoPerfil(anterior) !== bloqueioDoPerfil(perfilConsultado))) {
+      geracaoContexto.current += 1;
+    }
+    perfilAtual.current = perfilConsultado;
+    setPerfil({ usuarioId, dados: perfilConsultado });
+    return perfilConsultado;
+  }, [usuarioId]);
+
+  useEffect(() => {
+    if (usuarioId) atualizarPerfil();
+    return () => { consultaPerfil.current += 1; };
+  }, [usuarioId, revisaoPerfil, atualizarPerfil]);
+
+  if (session === undefined || (session && perfil?.usuarioId !== usuarioId)) {
+    return (
+      <div className="min-h-screen bg-white dark:bg-gray-950 flex items-center justify-center">
+        <div className="animate-spin rounded-full h-16 w-16 border-t-2 border-b-2 border-indigo-600" />
+      </div>
+    );
+  }
+  if (!session) return <Auth />;
+
+  const dados = perfil.dados;
+  const sair = () => supabase.auth.signOut();
+  const bloqueio = dados && bloqueioDoPerfil(dados);
+  if (bloqueio) return <AccessDenied type={bloqueio} onLogout={sair} />;
+  if (!dados?.consultoria_id) {
+    return (
+      <main className="min-h-screen flex flex-col items-center justify-center gap-4 dark:bg-gray-950 dark:text-white">
+        <p>Não foi possível identificar a consultoria desta sessão.</p>
+        <button type="button" onClick={sair}>Voltar ao login</button>
+      </main>
+    );
+  }
+
+  const contexto = identificarContexto(dados);
+  const geracao = geracaoContexto.current;
+  const contextoAtivo = () => geracao === geracaoContexto.current && usuarioAtual.current === usuarioId && perfilAtual.current &&
+    identificarContexto(perfilAtual.current) === contexto && !bloqueioDoPerfil(perfilAtual.current);
+  return <AreaAutenticada key={geracao} contexto={contexto} contextoAtivo={contextoAtivo}
+    session={session} profileData={dados} atualizarPerfil={atualizarPerfil} />;
+};
+
+const AreaAutenticada = ({ contexto, contextoAtivo, session, profileData, atualizarPerfil }) => {
+  const usuarioId = session.user.id;
+  const consultoriaId = profileData.consultoria_id;
+  const userRole = resolveProfileRole(profileData);
   // =========================================================
   // ESTADOS
   // =========================================================
-  const [userRole, setUserRole] = useState(null);
-  const [accessDeniedType, setAccessDeniedType] = useState(null);
-
   const [servicos, setServicos] = useState([]);
   const [clientes, setClientes] = useState([]);
   const [canais, setCanais] = useState([]);
+  const [consultores, setConsultores] = useState([]);
+  const [catalogoPronto, setCatalogoPronto] = useState(false);
 
   const [listaDemandas, setListaDemandas] = useState([]);
   const [listaSolicitantesGeral, setListaSolicitantesGeral] = useState([]);
 
   const [loading, setLoading] = useState(true);
 
-  const [activeTab, setActiveTab] = useState(() => {
-    return localStorage.getItem("lastActiveTab") || "dashboard";
+  const [estadoInicial] = useState(() => {
+    try {
+      const estado = JSON.parse(sessionStorage.getItem(CHAVE_ESTADO_CONTEXTO));
+      return estado?.contexto === contexto ? estado : {};
+    } catch {
+      return {};
+    }
   });
+  const [activeTab, setActiveTab] = useState(estadoInicial.activeTab || "dashboard");
 
   const [viewMode, setViewMode] = useState("list");
   const [selectedTenantId, setSelectedTenantId] = useState(null);
 
   const [showModal, setShowModal] = useState(false);
+  const [origemDemanda, setOrigemDemanda] = useState(null);
+  const [preparandoDemanda, setPreparandoDemanda] = useState(null);
+  const aberturaDemanda = useRef(false);
+  const conteudoRef = useRef(null);
+  const posicaoServicos = useRef(null);
+  const consultaServicos = useRef(0);
 
   const [emailEnviando, setEmailEnviando] = useState(false);
+  const emailEmAndamento = useRef(false);
+  const atualizacaoEmMassa = useRef(false);
 
   const [toast, setToast] = useState({
     mensagem: "",
@@ -93,11 +223,7 @@ const App = () => {
 
   const [editingCliente, setEditingCliente] = useState(null);
 
-  const [session, setSession] = useState(null);
-
   const [showConfigModal, setShowConfigModal] = useState(false);
-
-  const [profileData, setProfileData] = useState(null);
 
   const [confirmModalOpen, setConfirmModalOpen] = useState(false);
 
@@ -124,8 +250,6 @@ const App = () => {
 
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
-  const [filtrosConsultores, setFiltrosConsultores] = useState([]);
-
   const [selectedIds, setSelectedIds] = useState([]);
 
   // =========================================================
@@ -136,6 +260,7 @@ const App = () => {
   const isGP = userRole === "gp";
 
   const canManageOperation = isAdmin || isGP;
+  const contextoOperacoes = { usuarioId, consultoriaId, podeGerenciar: canManageOperation, ativo: contextoAtivo };
 
   const canViewFinancial = [
     "admin",
@@ -177,13 +302,6 @@ const App = () => {
   }, [activeTab, userRole, isAdmin, isSuperAdmin]);
 
   // =========================================================
-  // SALVAR ABA ATUAL
-  // =========================================================
-  useEffect(() => {
-    localStorage.setItem("lastActiveTab", activeTab);
-  }, [activeTab]);
-
-  // =========================================================
   // MENU PDF / EXCEL
   // =========================================================
   const [showPdfMenu, setShowPdfMenu] = useState(false);
@@ -196,31 +314,31 @@ const App = () => {
   // =========================================================
   // FILTROS
   // =========================================================
-  const [filtros, setFiltros] = useState(() => {
-    const filtrosSalvos = localStorage.getItem("filtrosConsultFlow");
+  const [filtrosSalvos, setFiltros] = useState(() => ({
+    ...FILTROS_SERVICOS_VAZIOS,
+    ...estadoInicial.filtros,
+  }));
+  const [preservarFiltros, setPreservarFiltros] = useState(false);
+  const alterarFiltros = (valores) => {
+    setPreservarFiltros(false);
+    setFiltros(valores);
+  };
 
-    if (filtrosSalvos) {
-      try {
-        return JSON.parse(filtrosSalvos);
-      } catch (e) {
-        console.error("Erro ao ler filtros salvos", e);
-      }
+  useLayoutEffect(() => {
+    const posicao = posicaoServicos.current;
+    if (posicao !== null && activeTab === "servicos" && conteudoRef.current) {
+      conteudoRef.current.scrollTop = posicao;
     }
-
-    return {
-      canal: [],
-      cliente: [],
-      status: [],
-      demanda: [],
-      dataInicio: "",
-      dataFim: "",
-      solicitantes: [],
-    };
-  });
+    posicaoServicos.current = null;
+  }, [servicos, activeTab]);
 
   useEffect(() => {
-    localStorage.setItem("filtrosConsultFlow", JSON.stringify(filtros));
-  }, [filtros]);
+    try {
+      sessionStorage.setItem(CHAVE_ESTADO_CONTEXTO, JSON.stringify({ contexto, activeTab, filtros: filtrosSalvos }));
+    } catch {
+      // Preferências ficam em memória quando a sessão do navegador não é gravável.
+    }
+  }, [contexto, activeTab, filtrosSalvos]);
 
   // =========================================================
   // FORMULÁRIO SERVIÇO
@@ -274,41 +392,15 @@ const App = () => {
   }, []);
 
   // =========================================================
-  // SESSÃO
-  // =========================================================
-  const getSession = async () => {
-    setLoading(true);
-
-    const {
-      data: { session },
-      error,
-    } = await supabase.auth.getSession();
-
-    if (error) {
-      console.error("Erro sessão:", error);
-
-      alert("Erro de autenticação!");
-    }
-
-    setSession(session);
-
-    setLoading(false);
-  };
-
-  // =========================================================
   // CONFIGURAÇÕES
   // =========================================================
   const carregarConfiguracao = useCallback(async () => {
-    if (!session?.user?.id) {
-      return;
-    }
-
     try {
       const { data, error } = await supabase
         .from("configuracoes")
         .select("chave, valor")
         .in("chave", ["valor_hora_padrao", "nome_consultor"])
-        .eq("user_id", session.user.id);
+        .eq("user_id", usuarioId);
 
       if (error) {
         console.error("Erro config:", error);
@@ -334,12 +426,12 @@ const App = () => {
     } catch (error) {
       console.error("Erro config:", error);
     }
-  }, [session]);
+  }, [usuarioId]);
 
   // =========================================================
   // TOAST
   // =========================================================
-  const showToast = (mensagem, tipo = "sucesso") => {
+  const showToast = useCallback((mensagem, tipo = "sucesso") => {
     setToast({
       visivel: true,
       mensagem,
@@ -352,144 +444,88 @@ const App = () => {
         visivel: false,
       }));
     }, 3000);
-  };
+  }, []);
 
   // =========================================================
   // CARREGAR DADOS
   // =========================================================
-  const carregarDados = useCallback(async () => {
-    if (!session?.user?.id) {
-      return;
+  const carregarServicos = useCallback(async () => {
+    const consulta = ++consultaServicos.current;
+    const camposServicos =
+      userRole === "gp"
+        ? `
+                id,
+                user_id,
+                consultoria_id,
+                data,
+                hora_inicial,
+                hora_final,
+                atividade,
+                solicitante,
+                cliente,
+                canal_id,
+                status,
+                numero_nfs,
+                os_op_dpc,
+                observacoes,
+                demanda_id,
+                horas,
+                qtd_horas,
+                canais(nome),
+                profiles(nome),
+                demandas(codigo, titulo, cliente_id, canal_id, consultoria_id)
+              `
+        : `
+                *,
+                canais(nome),
+                profiles(nome),
+                demandas(codigo, titulo, cliente_id, canal_id, consultoria_id)
+              `;
+
+    let query = supabase
+      .from("servicos_prestados")
+      .select(camposServicos)
+      .eq("consultoria_id", consultoriaId);
+
+    if (!canManageOperation) {
+      query = query.eq("user_id", usuarioId);
     }
 
+    const { data: dataServicos, error: errorServicos } = await query.order(
+      "data",
+      {
+        ascending: false,
+      }
+    );
+
+    if (errorServicos) {
+      throw errorServicos;
+    }
+
+    const servicosSeguros =
+      userRole === "gp"
+        ? (dataServicos || []).map((servico) => {
+            const dadosOperacionais = {
+              ...servico,
+            };
+
+            delete dadosOperacionais.valor_hora;
+            delete dadosOperacionais.valor_total;
+
+            return dadosOperacionais;
+          })
+        : dataServicos || [];
+    if (consulta === consultaServicos.current) setServicos(servicosSeguros);
+  }, [consultoriaId, usuarioId, userRole, canManageOperation]);
+
+  const carregarDados = useCallback(async () => {
     try {
-      const { data: userProfile, error: profileError } = await supabase
-        .from("profiles")
-        .select("*, consultorias(id, status)")
-        .eq("id", session.user.id)
-        .single();
+      await carregarServicos();
 
-      if (profileError || !userProfile) {
-        return;
-      }
-
-      setProfileData(userProfile);
-
-      const roleEfetiva =
-        userProfile.role === "super_admin"
-          ? "super_admin"
-          : ["admin", "dono", "gp"].includes(userProfile.role)
-          ? userProfile.role
-          : ["admin", "dono", "super_admin", "gp"].includes(userProfile.cargo)
-          ? userProfile.cargo
-          : userProfile.role || userProfile.cargo || "consultor";
-
-      setUserRole(roleEfetiva);
-
-      if (userProfile.ativo === false) {
-        setAccessDeniedType("usuario_bloqueado");
-
-        return;
-      }
-
-      if (userProfile.consultorias?.status === "bloqueada") {
-        setAccessDeniedType("consultoria_bloqueada");
-
-        return;
-      }
-
-      setAccessDeniedType(null);
-
-      const meuId = userProfile.consultoria_id;
-
-      if (!meuId) {
-        return;
-      }
-
-      // =================================================
-      // SERVIÇOS
-      // =================================================
-      const camposServicos =
-        roleEfetiva === "gp"
-          ? `
-                  id,
-                  user_id,
-                  consultoria_id,
-                  data,
-                  hora_inicial,
-                  hora_final,
-                  atividade,
-                  solicitante,
-                  cliente,
-                  canal_id,
-                  status,
-                  numero_nfs,
-                  os_op_dpc,
-                  observacoes,
-                  demanda_id,
-                  horas,
-                  qtd_horas,
-                  canais(nome),
-                  profiles(nome),
-                  demandas(codigo, titulo)
-                `
-          : `
-                  *,
-                  canais(nome),
-                  profiles(nome),
-                  demandas(codigo, titulo)
-                `;
-
-      let query = supabase
-        .from("servicos_prestados")
-        .select(camposServicos)
-        .eq("consultoria_id", meuId);
-
-      const podeGerenciarOperacao = [
-        "admin",
-        "dono",
-        "super_admin",
-        "gp",
-      ].includes(roleEfetiva);
-
-      if (!podeGerenciarOperacao) {
-        query = query.eq("user_id", session.user.id);
-      }
-
-      const { data: dataServicos, error: errorServicos } = await query.order(
-        "data",
-        {
-          ascending: false,
-        }
-      );
-
-      if (errorServicos) {
-        throw errorServicos;
-      }
-
-      const servicosSeguros =
-        roleEfetiva === "gp"
-          ? (dataServicos || []).map((servico) => {
-              const dadosOperacionais = {
-                ...servico,
-              };
-
-              delete dadosOperacionais.valor_hora;
-              delete dadosOperacionais.valor_total;
-
-              return dadosOperacionais;
-            })
-          : dataServicos || [];
-
-      setServicos(servicosSeguros);
-
-      // =================================================
-      // CLIENTES
-      // =================================================
       const { data: dataClientes, error: errorClientes } = await supabase
         .from("clientes")
         .select("*")
-        .eq("consultoria_id", meuId)
+        .eq("consultoria_id", consultoriaId)
         .order("nome", {
           ascending: true,
         });
@@ -498,7 +534,6 @@ const App = () => {
         throw errorClientes;
       }
 
-      setClientes(dataClientes || []);
 
       // =================================================
       // CANAIS
@@ -507,52 +542,52 @@ const App = () => {
         .from("canais")
         .select("*")
         .eq("ativo", true)
-        .eq("consultoria_id", meuId)
+        .eq("consultoria_id", consultoriaId)
         .order("nome", {
           ascending: true,
         });
 
-      if (!errorCanais) {
-        setCanais(dataCanais || []);
-      }
-
       // =================================================
       // DEMANDAS
       // =================================================
-      const { data: dataDemandas } = await supabase
+      let consultaDemandas = supabase
         .from("demandas")
-        .select("id, codigo, titulo")
-        .eq("consultoria_id", meuId)
-        .neq("status", "Cancelada")
-        .order("created_at", {
-          ascending: false,
-        });
-
-      if (dataDemandas) {
-        setListaDemandas(dataDemandas);
-      }
+        .select("id, codigo, titulo, cliente_id, canal_id, consultoria_id")
+        .eq("consultoria_id", consultoriaId)
+        .neq("status", "Cancelada");
+      if (!canManageOperation) consultaDemandas = consultaDemandas.eq("vencedor_id", usuarioId);
+      const { data: dataDemandas, error: errorDemandas } = await consultaDemandas
+        .order("created_at", { ascending: false });
 
       // =================================================
       // SOLICITANTES
       // =================================================
-      if (dataClientes && dataClientes.length > 0) {
-        const idsClientes = dataClientes.map((cliente) => cliente.id);
-
-        const { data: dataSolicitantes } = await supabase
+      const idsClientes = (dataClientes || []).map((cliente) => cliente.id);
+      const [resultadoSolicitantes, resultadoConsultores] = await Promise.all([
+        idsClientes.length ? supabase
           .from("solicitantes")
           .select("id, nome, cliente_id")
+          .eq("consultoria_id", consultoriaId)
           .in("cliente_id", idsClientes)
           .eq("ativo", true)
-          .order("nome");
+          .order("nome") : { data: [] },
+        canManageOperation ? supabase.from("profiles")
+          .select("id, nome, email, consultoria_id")
+          .eq("consultoria_id", consultoriaId)
+          .eq("ativo", true)
+          .order("nome") : { data: [] },
+      ]);
 
-        if (dataSolicitantes) {
-          setListaSolicitantesGeral(dataSolicitantes);
-        }
-      }
+      setClientes(dataClientes || []);
+      if (!errorCanais) setCanais(dataCanais || []);
+      if (!errorDemandas) setListaDemandas(dataDemandas || []);
+      if (!resultadoSolicitantes.error) setListaSolicitantesGeral(resultadoSolicitantes.data || []);
+      if (!resultadoConsultores.error) setConsultores(resultadoConsultores.data || []);
+      setCatalogoPronto(!errorCanais && !errorDemandas && !resultadoSolicitantes.error && !resultadoConsultores.error);
     } catch (error) {
       console.error("Erro ao carregar dados:", error);
     }
-  }, [session]);
+  }, [consultoriaId, usuarioId, canManageOperation, carregarServicos]);
 
   // =========================================================
   // SALVAR CONFIGURAÇÃO
@@ -636,8 +671,7 @@ const App = () => {
       showToast("Perfil atualizado com sucesso!", "sucesso");
 
       setShowConfigModal(false);
-
-      carregarDados();
+      await atualizarPerfil();
     } catch (error) {
       console.error("Erro ao salvar perfil:", error);
 
@@ -647,59 +681,9 @@ const App = () => {
     }
   };
 
-  // =========================================================
-  // AUTENTICAÇÃO
-  // =========================================================
   useEffect(() => {
-    getSession();
-
-    const { data: authListener } = supabase.auth.onAuthStateChange(
-      (event, newSession) => {
-        setSession((prevSession) => {
-          const tokenAnterior = prevSession?.access_token ?? null;
-          const tokenNovo = newSession?.access_token ?? null;
-
-          // O GoTrue notifica SIGNED_IN toda vez que a aba volta ao foco,
-          // mesmo sem o token ter mudado de verdade (visibilitychange interno
-          // do auth-js). Se o token é o mesmo, devolve a MESMA referência
-          // para o React não re-renderizar e o efeito de recarregar dados
-          // (dep [session]) não disparar à toa.
-          if (tokenAnterior === tokenNovo) {
-            return prevSession;
-          }
-
-          return newSession;
-        });
-
-        if (event === "SIGNED_IN") {
-          setAccessDeniedType(null);
-        }
-      }
-    );
-
-    return () => {
-      authListener.subscription.unsubscribe();
-    };
-  }, []);
-
-  // =========================================================
-  // CARREGAR DADOS DA SESSÃO
-  // =========================================================
-  useEffect(() => {
-    if (session) {
-      setLoading(true);
-
-      Promise.all([carregarDados(), carregarConfiguracao()]).finally(() => {
-        setLoading(false);
-      });
-    } else {
-      setServicos([]);
-      setClientes([]);
-      setCanais([]);
-      setUserRole(null);
-      setProfileData(null);
-    }
-  }, [session, carregarDados, carregarConfiguracao]);
+    Promise.all([carregarDados(), carregarConfiguracao()]).finally(() => setLoading(false));
+  }, [carregarDados, carregarConfiguracao]);
 
   // =========================================================
   // HISTÓRICO / VOLTAR
@@ -764,131 +748,91 @@ const App = () => {
   // =========================================================
   // UPDATE EM MASSA
   // =========================================================
-  const handleBulkStatusUpdate = (novoStatus) => {
-    if (selectedIds.length === 0) {
-      return;
+  const selecionarServicosDoContexto = (ids = selectedIds) => {
+    const selecionados = contextoAtivo() && obterServicosSelecionados(ids, servicosDoContexto);
+    if (!selecionados) {
+      setSelectedIds([]);
+      showToast("A seleção não está mais disponível nesta sessão. Selecione os serviços novamente.", "aviso");
+      return null;
     }
+    return selecionados;
+  };
 
-    setStatusEmMassaPendente(novoStatus);
+  const tokenDaOperacao = async () => {
+    if (!contextoAtivo()) return null;
+    const { data, error } = await supabase.auth.getSession();
+    const sessaoAtual = data?.session;
+    if (error || sessaoAtual?.user?.id !== usuarioId || !contextoAtivo()) return null;
+    const perfilRecente = await atualizarPerfil();
+    return perfilRecente && contextoAtivo() ? sessaoAtual.access_token : null;
+  };
+
+  const handleBulkStatusUpdate = (novoStatus) => {
+    const selecionados = selecionarServicosDoContexto();
+    if (!selecionados?.length) return;
+    setStatusEmMassaPendente({ status: novoStatus, ids: selecionados.map(({ id }) => id) });
   };
 
   const confirmarBulkStatusUpdate = async () => {
-    const novoStatus = statusEmMassaPendente;
+    if (!statusEmMassaPendente || atualizacaoEmMassa.current) return;
+    const { status, ids } = statusEmMassaPendente;
+    if (!selecionarServicosDoContexto(ids)) return;
 
+    atualizacaoEmMassa.current = true;
+    setLoading(true);
     try {
-      setLoading(true);
-
-      const { error } = await supabase
-        .from("servicos_prestados")
-        .update({
-          status: novoStatus,
-        })
-        .in("id", selectedIds);
-
-      if (error) {
-        throw error;
+      if (!await tokenDaOperacao()) {
+        showToast("Não foi possível confirmar a sessão para atualizar a seleção.", "erro");
+        return;
       }
 
-      showToast(
-        `${selectedIds.length} serviços atualizados com sucesso!`,
-        "sucesso"
-      );
+      const { indisponiveis, confirmados } = await atualizarStatusSelecionados(supabase, ids, status, {
+        consultoriaId, usuarioId, podeGerenciar: canManageOperation, ativo: contextoAtivo,
+      });
+      if (!contextoAtivo()) return;
 
-      setSelectedIds([]);
-
+      if (indisponiveis) {
+        setSelectedIds([]);
+        showToast("Alguns serviços não estão mais disponíveis. Selecione os registros novamente.", "aviso");
+      } else {
+        setSelectedIds((atuais) => atuais.filter((id) => !confirmados.includes(id)));
+        if (confirmados.length === ids.length) {
+          showToast(`${confirmados.length} serviço(s) com status atualizado.`, "sucesso");
+        } else {
+          showToast(`O banco confirmou ${confirmados.length} de ${ids.length} serviços. Confira a lista antes de tentar novamente.`, "aviso");
+        }
+      }
       await carregarDados();
     } catch (error) {
       console.error("Erro no update em massa:", error);
-
-      showToast("Erro ao atualizar serviços em massa.", "erro");
+      showToast("Não foi possível confirmar a atualização em massa. Confira a lista antes de tentar novamente.", "erro");
     } finally {
+      atualizacaoEmMassa.current = false;
       setLoading(false);
       setStatusEmMassaPendente(null);
     }
   };
 
   // =========================================================
-  // SALVAR SERVIÇO
+  // ATUALIZAR A LISTA APÓS A GRAVAÇÃO
   // =========================================================
-  const salvarServico = async () => {
+  const atualizarListaAposSalvar = async () => {
+    if (!contextoAtivo()) return;
+    if (activeTab === "servicos") {
+      posicaoServicos.current = conteudoRef.current?.scrollTop ?? null;
+      setPreservarFiltros(true);
+    }
     try {
-      if (!profileData?.consultoria_id) {
-        throw new Error("Consultoria não identificada no perfil.");
+      await carregarServicos();
+      if (contextoAtivo()) {
+        showToast(editingService ? "Serviço atualizado com sucesso!" : "Serviço cadastrado com sucesso!", "sucesso");
       }
-
-      const dadosParaSalvar = {
-        ...formData,
-
-        user_id: editingService ? editingService.user_id : session.user.id,
-
-        consultoria_id: profileData.consultoria_id,
-
-        canal_id: formData.canal_id === "" ? null : formData.canal_id,
-
-        cliente: formData.cliente === "" ? null : formData.cliente,
-      };
-
-      if (!canViewFinancial) {
-        delete dadosParaSalvar.valor_hora;
-        delete dadosParaSalvar.valor_total;
-      }
-
-      let error;
-
-      if (editingService) {
-        if (!editingService.id) {
-          throw new Error("ID do serviço não encontrado para edição.");
-        }
-
-        const { error: updateError } = await supabase
-          .from("servicos_prestados")
-          .update(dadosParaSalvar)
-          .eq("id", editingService.id);
-
-        error = updateError;
-      } else {
-        const { error: insertError } = await supabase
-          .from("servicos_prestados")
-          .insert([dadosParaSalvar]);
-
-        error = insertError;
-      }
-
-      if (error) {
-        throw error;
-      }
-
-      showToast(
-        editingService
-          ? "Serviço atualizado com sucesso!"
-          : "Serviço cadastrado com sucesso!",
-        "sucesso"
-      );
-
-      setShowModal(false);
-
-      setEditingService(null);
-
-      resetForm();
-
-      await carregarDados();
-    } catch (error) {
-      console.error("Erro CRÍTICO ao salvar:", error);
-
-      showToast(
-        "Erro ao salvar: " +
-          (error.message || error.details || "Erro desconhecido"),
-        "erro"
-      );
+    } catch {
+      posicaoServicos.current = null;
+      if (contextoAtivo()) showToast("Serviço salvo. Não foi possível atualizar a lista; recarregue a tela para conferir.", "aviso");
     }
   };
 
-  // =========================================================
-  // DELETAR SERVIÇO
-  // =========================================================
-
-  // Executa a exclusão direto, sem perguntar.
-  // Usada pelo ServiceModal, que já tem sua própria confirmação.
   const executarExclusaoServico = async (id) => {
     try {
       const { error } = await supabase
@@ -1098,8 +1042,6 @@ const App = () => {
 
     if (error) {
       console.error(error);
-    } else {
-      setSession(null);
     }
 
     setLoading(false);
@@ -1108,27 +1050,13 @@ const App = () => {
   // =========================================================
   // RELATÓRIOS / EMAIL
   // =========================================================
-  const blobToBase64 = (blob) => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-
-      reader.onloadend = () => resolve(reader.result);
-
-      reader.onerror = reject;
-
-      reader.readAsDataURL(blob);
-    });
-  };
 
   const handleGerarPDF = (semValores = false) => {
     const semValoresEfetivo = canViewFinancial ? semValores : true;
 
-    const baseDados = servicosFiltradosData;
-
-    const dadosParaRelatorio =
-      selectedIds.length > 0
-        ? baseDados.filter((servico) => selectedIds.includes(servico.id))
-        : baseDados;
+    const selecionados = selecionarServicosDoContexto();
+    if (!selecionados) return;
+    const dadosParaRelatorio = selecionados.length ? selecionados : servicosFiltradosData;
 
     if (dadosParaRelatorio.length === 0) {
       showToast("Nenhum serviço disponível para gerar o relatório.", "erro");
@@ -1166,12 +1094,9 @@ const App = () => {
   const handleExportarExcel = (semValores = false) => {
     const semValoresEfetivo = canViewFinancial ? semValores : true;
 
-    const baseDados = servicosFiltradosData;
-
-    const dadosParaExportar =
-      selectedIds.length > 0
-        ? baseDados.filter((servico) => selectedIds.includes(servico.id))
-        : baseDados;
+    const selecionados = selecionarServicosDoContexto();
+    if (!selecionados) return;
+    const dadosParaExportar = selecionados.length ? selecionados : servicosFiltradosData;
 
     if (dadosParaExportar.length === 0) {
       showToast("Nenhum serviço disponível para exportar.", "erro");
@@ -1195,183 +1120,52 @@ const App = () => {
   };
 
   const handleEnviarEmail = async () => {
-    if (!filtros.cliente || filtros.cliente.length === 0) {
-      showToast("Selecione um cliente no filtro.", "erro");
+    if (emailEmAndamento.current) return;
 
+    const selecionados = selecionarServicosDoContexto();
+    if (!selecionados) return;
+    const envio = prepararEnvioRelatorio(selecionados, servicosFiltradosData,
+      clientes.filter((cliente) => cliente.consultoria_id === consultoriaId), filtros.cliente);
+    if (envio.erro) {
+      showToast(envio.erro, "aviso");
       return;
     }
 
-    const dadosParaEnvio =
-      selectedIds.length > 0
-        ? servicosFiltradosData.filter((servico) =>
-            selectedIds.includes(servico.id)
-          )
-        : servicosFiltradosData;
-
-    if (dadosParaEnvio.length === 0) {
-      showToast("Não há serviços selecionados para enviar.", "erro");
-
-      return;
-    }
-
-    const nomeClienteAlvo = filtros.cliente[0];
-
-    const clienteSelecionado = clientes.find(
-      (cliente) => cliente.nome === nomeClienteAlvo
-    );
-
-    if (!clienteSelecionado) {
-      showToast("Cliente não encontrado.", "erro");
-
-      return;
-    }
-
+    emailEmAndamento.current = true;
     setEmailEnviando(true);
-
     try {
-      const { data: todosSolicitantes, error } = await supabase
-        .from("solicitantes")
-        .select("*")
-        .eq("cliente_id", clienteSelecionado.id);
-
-      if (error) {
-        throw error;
-      }
-
-      const pacotesDeEnvio = {};
-
-      let servicosSemDestino = 0;
-
-      dadosParaEnvio.forEach((servico) => {
-        if (servico.cliente !== clienteSelecionado.nome) {
-          return;
-        }
-
-        let emailDestino = null;
-
-        let emailCC = null;
-
-        const nomeNoServico = (servico.solicitante || "").trim().toLowerCase();
-
-        const solicitanteEncontrado = todosSolicitantes.find(
-          (solicitante) =>
-            solicitante.nome.trim().toLowerCase() === nomeNoServico
-        );
-
-        if (solicitanteEncontrado) {
-          if (solicitanteEncontrado.coordenador_id) {
-            const chefe = todosSolicitantes.find(
-              (solicitante) =>
-                solicitante.id === solicitanteEncontrado.coordenador_id
-            );
-
-            if (chefe && chefe.email) {
-              emailDestino = chefe.email;
-
-              if (solicitanteEncontrado.email) {
-                emailCC = solicitanteEncontrado.email;
-              }
-            }
-          } else if (solicitanteEncontrado.email) {
-            emailDestino = solicitanteEncontrado.email;
-          }
-        }
-
-        if (!emailDestino) {
-          servicosSemDestino++;
-
-          return;
-        }
-
-        if (!pacotesDeEnvio[emailDestino]) {
-          pacotesDeEnvio[emailDestino] = {
-            destinatario: emailDestino,
-
-            servicos: [],
-
-            ccs: new Set(),
-          };
-        }
-
-        pacotesDeEnvio[emailDestino].servicos.push(servico);
-
-        if (emailCC) {
-          pacotesDeEnvio[emailDestino].ccs.add(emailCC);
-        }
-      });
-
-      if (Object.keys(pacotesDeEnvio).length === 0) {
-        showToast("Nenhum e-mail de gestor/solicitante encontrado.", "erro");
-
+      const token = await tokenDaOperacao();
+      if (!token || !contextoAtivo()) {
+        showToast("Entre novamente para enviar relatórios.", "erro");
         return;
       }
 
-      let enviados = 0;
-
-      for (const [emailDestino, pacote] of Object.entries(pacotesDeEnvio)) {
-        const listaCCs = Array.from(pacote.ccs);
-
-        showToast(`Enviando para ${emailDestino}...`, "aviso");
-
-        const nomeParaRelatorio =
-          nomeConsultor || session?.user?.email || "Consultor";
-
-        const pdfBlob = gerarRelatorioPDF(
-          pacote.servicos,
-          filtros,
-          nomeParaRelatorio,
-          !canViewFinancial
-        );
-
-        if (!pdfBlob) {
-          throw new Error("Falha ao gerar PDF");
-        }
-
-        const pdfBase64 = await blobToBase64(pdfBlob);
-
-        const response = await fetch("/api/enviar-email", {
-          method: "POST",
-
-          headers: {
-            "Content-Type": "application/json",
-          },
-
-          body: JSON.stringify({
-            email: emailDestino,
-
-            cc: listaCCs,
-
-            nomeCliente: clienteSelecionado.nome,
-
-            pdfBase64,
-
-            periodo: filtros.dataInicio
-              ? `${new Date(filtros.dataInicio).toLocaleDateString()} a ...`
-              : "Período Geral",
-          }),
-        });
-
-        if (response.ok) {
-          enviados++;
-        }
+      const response = await fetch("/api/enviar-email", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + token,
+        },
+        body: JSON.stringify(envio),
+      });
+      const resultado = await response.json().catch(() => null);
+      if (!response.ok || !resultado) {
+        showToast(resultado?.error || "Erro no processo de envio.", "erro");
+        return;
       }
 
-      if (servicosSemDestino > 0) {
-        showToast(
-          `Enviados: ${enviados}. Atenção: ${servicosSemDestino} serviços sem email cadastrado.`,
-          "aviso"
-        );
-      } else {
-        showToast(
-          `Sucesso! ${enviados} pacote(s) de email enviados.`,
-          "sucesso"
-        );
+      const { enviados, falhas, semDestinatario } = resultado;
+      if (![enviados, falhas, semDestinatario].every((contagem) => Number.isInteger(contagem) && contagem >= 0)) {
+        throw new Error("Retorno do envio inválido");
       }
-    } catch (error) {
-      console.error("Erro:", error);
-
-      showToast("Erro no processo de envio.", "erro");
+      const mensagens = ["Pacotes enviados: " + enviados + "."];
+      if (semDestinatario) mensagens.push(semDestinatario + " serviço(s) sem destinatário válido.");
+      if (falhas) mensagens.push(falhas + " pacote(s) com falha ou entrega parcial. Confira antes de reenviar.");
+      showToast(mensagens.join(" "), !enviados || falhas || semDestinatario ? "aviso" : "sucesso");
+    } catch {
+      showToast("O resultado do envio não foi confirmado. Confira antes de reenviar.", "erro");
     } finally {
+      emailEmAndamento.current = false;
       setEmailEnviando(false);
     }
   };
@@ -1379,9 +1173,9 @@ const App = () => {
   // =========================================================
   // FORMULÁRIOS
   // =========================================================
-  const resetForm = () => {
+  const resetForm = (vinculos = {}) => {
     setFormData({
-      data: new Date().toISOString().split("T")[0],
+      data: dataLocal(new Date()),
 
       hora_inicial: "09:00",
 
@@ -1404,7 +1198,52 @@ const App = () => {
       os_op_dpc: "",
 
       observacoes: "",
+      ...vinculos,
     });
+  };
+
+  const apontarPelaDemanda = async (demandaId) => {
+    if (aberturaDemanda.current || !contextoAtivo()) return;
+    aberturaDemanda.current = true;
+    setPreparandoDemanda(demandaId);
+    try {
+      if (!await tokenDaOperacao()) return;
+      const demanda = await consultarDemandaParaLancamento(supabase, demandaId, contextoOperacoes);
+      if (!contextoAtivo()) return;
+      if (!demanda) {
+        showToast("A demanda ou seus vínculos não estão disponíveis para lançamento.", "aviso");
+        return;
+      }
+      setEditingService(null);
+      setOrigemDemanda(demanda);
+      resetForm({
+        demanda_id: demanda.id,
+        cliente: demanda.clientes.nome,
+        canal_id: demanda.canal_id || "",
+        os_op_dpc: demanda.os_op_dpc || "",
+      });
+      setShowModal(true);
+    } catch {
+      if (contextoAtivo()) showToast("Não foi possível carregar a demanda para lançamento.", "erro");
+    } finally {
+      aberturaDemanda.current = false;
+      setPreparandoDemanda(null);
+    }
+  };
+
+  const abrirServicosDoDashboard = ({ clientes: nomes, consultores: ids, inicio, fim }) => {
+    if (!contextoAtivo()) return;
+    alterarFiltros({
+      ...FILTROS_SERVICOS_VAZIOS,
+      cliente: nomes,
+      consultor: canManageOperation ? ids : [],
+      dataInicio: inicio,
+      dataFim: fim,
+    });
+    setSelectedIds([]);
+    setStatusEmMassaPendente(null);
+    if (conteudoRef.current) conteudoRef.current.scrollTop = 0;
+    setActiveTab("servicos");
   };
 
   const resetClienteForm = () => {
@@ -1417,6 +1256,7 @@ const App = () => {
   };
 
   const editarServico = (servico) => {
+    setOrigemDemanda(null);
     setEditingService(servico);
 
     setFormData({
@@ -1453,37 +1293,21 @@ const App = () => {
   };
 
   const handleDuplicateService = (servicoOriginal) => {
-    setFormData({
-      data: servicoOriginal.data,
-
-      hora_inicial: servicoOriginal.hora_inicial,
-
-      hora_final: servicoOriginal.hora_final,
-
-      valor_hora: canViewFinancial ? servicoOriginal.valor_hora : undefined,
-
-      atividade: servicoOriginal.atividade,
-
-      solicitante: servicoOriginal.solicitante || "",
-
-      cliente: servicoOriginal.cliente,
-
-      canal_id: servicoOriginal.canal_id || "",
-
-      status: "Pendente",
-
-      numero_nfs: "",
-
-      os_op_dpc: servicoOriginal.os_op_dpc || "",
-
-      observacoes: servicoOriginal.observacoes || "",
-
-      demanda_id: servicoOriginal.demanda_id || null,
-    });
-
+    const original = contextoAtivo() && servicosDoContexto.find(({ id }) => id === servicoOriginal.id);
+    if (!original) {
+      showToast("Este serviço não está disponível nesta sessão.", "aviso");
+      return;
+    }
+    const rascunho = prepararDuplicacaoServico(original, {
+      clientes, canais, solicitantes: listaSolicitantesGeral, demandas: listaDemandas,
+    }, consultoriaId);
     setEditingService(null);
-
+    setOrigemDemanda(rascunho.demanda);
+    resetForm(rascunho.campos);
     setShowModal(true);
+    if (rascunho.vinculosRemovidos) {
+      showToast("Alguns vínculos do serviço original não estão disponíveis. Confira o novo lançamento.", "aviso");
+    }
   };
 
   const editarCliente = (cliente) => {
@@ -1519,62 +1343,40 @@ const App = () => {
   // =========================================================
   // FILTROS DOS SERVIÇOS
   // =========================================================
+  const servicosDoContexto = useMemo(() => servicos.filter((servico) =>
+    servico.consultoria_id === consultoriaId && (canManageOperation || servico.user_id === usuarioId)
+  ), [servicos, consultoriaId, canManageOperation, usuarioId]);
+  const cascata = useMemo(() => {
+    const demandas = new Map(listaDemandas.filter((item) => item.consultoria_id === consultoriaId)
+      .map((item) => [item.id, item]));
+    for (const servico of servicosDoContexto) {
+      if (servico.demanda_id && !demandas.has(servico.demanda_id) &&
+        servico.demandas?.consultoria_id === consultoriaId) {
+        demandas.set(servico.demanda_id, { ...servico.demandas, id: servico.demanda_id });
+      }
+    }
+    return resolverFiltrosServicos(filtrosSalvos, {
+      servicos: servicosDoContexto,
+      canais: canais.filter((item) => item.consultoria_id === consultoriaId),
+      clientes: clientes.filter((item) => item.consultoria_id === consultoriaId),
+      consultores: consultores.filter((item) => item.consultoria_id === consultoriaId),
+      solicitantes: listaSolicitantesGeral,
+      demandas: [...demandas.values()],
+    }, preservarFiltros);
+  }, [filtrosSalvos, servicosDoContexto, canais, clientes, consultores, listaSolicitantesGeral, listaDemandas, consultoriaId, preservarFiltros]);
+  const { filtros, opcoes } = cascata;
+
+  useEffect(() => {
+    if (catalogoPronto && filtros !== filtrosSalvos) {
+      setFiltros((atuais) => atuais === filtrosSalvos ? filtros : atuais);
+    }
+  }, [catalogoPronto, filtros, filtrosSalvos]);
   const servicosFiltrados = () => {
-    let result = servicos.filter((servico) => {
-      if (filtros.canal.length > 0) {
-        const nomeCanalServico = servico.canais?.nome || "Direto";
-
-        if (!filtros.canal.includes(nomeCanalServico)) {
-          return false;
-        }
-      }
-
-      if (filtros.cliente.length > 0) {
-        if (!filtros.cliente.includes(servico.cliente)) {
-          return false;
-        }
-      }
-
-      if (filtros.status.length > 0) {
-        if (!filtros.status.includes(servico.status)) {
-          return false;
-        }
-      }
-
-      if (filtros.dataInicio && servico.data < filtros.dataInicio) {
-        return false;
-      }
-
-      if (filtros.dataFim && servico.data > filtros.dataFim) {
-        return false;
-      }
-
-      if (filtros.solicitantes && filtros.solicitantes.length > 0) {
-        const solNome = (servico.solicitante || "").trim();
-
-        if (!filtros.solicitantes.includes(solNome)) {
-          return false;
-        }
-      }
-
-      if (filtros.demanda && filtros.demanda.length > 0) {
-        const nomeDemanda = servico.demandas
-          ? `#${servico.demandas.codigo} - ${servico.demandas.titulo}`
-          : "Sem Demanda";
-
-        if (!filtros.demanda.includes(nomeDemanda)) {
-          return false;
-        }
-      }
-
-      if (filtrosConsultores.length > 0) {
-        if (!filtrosConsultores.includes(servico.user_id)) {
-          return false;
-        }
-      }
-
-      return true;
-    });
+    const result = servicosDoContexto.filter((servico) =>
+      cascata.filtrarServico(servico) &&
+      (!filtros.status.length || filtros.status.includes(servico.status)) &&
+      dataNoPeriodo(servico.data, { inicio: filtros.dataInicio, fim: filtros.dataFim })
+    );
 
     if (sortConfig.key) {
       result.sort((a, b) => {
@@ -1619,10 +1421,6 @@ const App = () => {
   // =========================================================
   // OPÇÕES DE FILTRO
   // =========================================================
-  const opcoesCanais = ["Direto", ...canais.map((canal) => canal.nome)];
-
-  const opcoesClientes = clientes.map((cliente) => cliente.nome);
-
   const opcoesStatus = [
     "Pendente",
     "Em aprovação",
@@ -1630,18 +1428,6 @@ const App = () => {
     "NF Emitida",
     "Pago",
   ];
-
-  const opcoesSolicitantes = [
-    ...new Set(
-      listaSolicitantesGeral.map((solicitante) => solicitante.nome.trim())
-    ),
-  ];
-
-  const opcoesDemandas = listaDemandas.map(
-    (demanda) => `#${demanda.codigo} - ${demanda.titulo}`
-  );
-
-  opcoesDemandas.push("Sem Demanda");
 
   const clientesAtivos = clientes.filter((cliente) => cliente.ativo !== false);
 
@@ -1664,36 +1450,6 @@ const App = () => {
 
     totalServicos: servicosFiltradosData.length,
   };
-
-  // =========================================================
-  // LOADING / AUTH
-  // =========================================================
-  if (loading && !session) {
-    return (
-      <div className="min-h-screen bg-white dark:bg-gray-950 flex items-center justify-center">
-        <div className="animate-spin rounded-full h-16 w-16 border-t-2 border-b-2 border-indigo-600" />
-      </div>
-    );
-  }
-
-  if (!session) {
-    return <Auth />;
-  }
-
-  if (accessDeniedType) {
-    return (
-      <AccessDenied
-        type={accessDeniedType}
-        onLogout={async () => {
-          await supabase.auth.signOut();
-
-          setSession(null);
-
-          setAccessDeniedType(null);
-        }}
-      />
-    );
-  }
 
   // =========================================================
   // RENDER
@@ -1796,6 +1552,8 @@ const App = () => {
           {activeTab === "servicos" && (
             <button
               onClick={() => {
+                setOrigemDemanda(null);
+                setEditingService(null);
                 resetForm();
 
                 setShowModal(true);
@@ -1812,7 +1570,7 @@ const App = () => {
         {/* ================================================= */}
         {/* CONTEÚDO */}
         {/* ================================================= */}
-        <main className="flex-1 overflow-y-auto bg-gray-50 dark:bg-gray-950">
+        <main ref={conteudoRef} className="flex-1 overflow-y-auto bg-gray-50 dark:bg-gray-950">
           <div className="w-full max-w-full px-4 md:px-8 py-6 animate-fade-in-up pb-10">
             {loading ? (
               <div className="text-center py-12">
@@ -1827,10 +1585,11 @@ const App = () => {
                 {/* DASHBOARD */}
                 {activeTab === "dashboard" && (
                   <Dashboard
-                    servicos={servicos}
+                    servicos={servicosDoContexto}
                     clientes={clientes}
                     userRole={userRole}
                     canViewFinancial={canViewFinancial}
+                    onAbrirServicos={abrirServicosDoDashboard}
                   />
                 )}
 
@@ -1850,7 +1609,7 @@ const App = () => {
                           </p>
 
                           <p className="text-xl font-black text-indigo-600 dark:text-indigo-400">
-                            {formatHoursInt(statsTabela.totalHoras)}
+                            {formatHours(statsTabela.totalHoras)}
                           </p>
                         </div>
 
@@ -1947,10 +1706,10 @@ const App = () => {
                       <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
                         <div className="col-span-full md:col-span-3 lg:col-span-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                           <MultiSelect
-                            options={opcoesCanais}
+                            options={opcoes.canais}
                             selected={filtros.canal}
                             onChange={(novos) =>
-                              setFiltros({
+                              alterarFiltros({
                                 ...filtros,
                                 canal: novos,
                               })
@@ -1959,10 +1718,10 @@ const App = () => {
                           />
 
                           <MultiSelect
-                            options={opcoesClientes}
+                            options={opcoes.clientes}
                             selected={filtros.cliente}
                             onChange={(novos) =>
-                              setFiltros({
+                              alterarFiltros({
                                 ...filtros,
                                 cliente: novos,
                               })
@@ -1970,11 +1729,22 @@ const App = () => {
                             placeholder="Clientes..."
                           />
 
+                          {canManageOperation && (
+                            <MultiSelect
+                              options={opcoes.consultores.map(({ id, nome, email }) => ({
+                                value: id, label: nome || email || "Consultor",
+                              }))}
+                              selected={filtros.consultor}
+                              onChange={(novos) => alterarFiltros({ ...filtros, consultor: novos })}
+                              placeholder="Consultores..."
+                            />
+                          )}
+
                           <MultiSelect
-                            options={opcoesSolicitantes}
+                            options={opcoes.solicitantes}
                             selected={filtros.solicitantes}
                             onChange={(novos) =>
-                              setFiltros({
+                              alterarFiltros({
                                 ...filtros,
                                 solicitantes: novos,
                               })
@@ -1986,7 +1756,7 @@ const App = () => {
                             options={opcoesStatus}
                             selected={filtros.status}
                             onChange={(novos) =>
-                              setFiltros({
+                              alterarFiltros({
                                 ...filtros,
                                 status: novos,
                               })
@@ -1995,10 +1765,10 @@ const App = () => {
                           />
 
                           <MultiSelect
-                            options={opcoesDemandas}
+                            options={opcoes.demandas}
                             selected={filtros.demanda}
                             onChange={(novos) =>
-                              setFiltros({
+                              alterarFiltros({
                                 ...filtros,
                                 demanda: novos,
                               })
@@ -2012,7 +1782,7 @@ const App = () => {
                             type="date"
                             value={filtros.dataInicio}
                             onChange={(event) =>
-                              setFiltros({
+                              alterarFiltros({
                                 ...filtros,
                                 dataInicio: event.target.value,
                               })
@@ -2024,7 +1794,7 @@ const App = () => {
                             type="date"
                             value={filtros.dataFim}
                             onChange={(event) =>
-                              setFiltros({
+                              alterarFiltros({
                                 ...filtros,
                                 dataFim: event.target.value,
                               })
@@ -2254,8 +2024,6 @@ const App = () => {
                         onDelete={deletarServico}
                         onSort={handleSort}
                         sortConfig={sortConfig}
-                        filtrosConsultores={filtrosConsultores}
-                        setFiltrosConsultores={setFiltrosConsultores}
                         isAdmin={canManageOperation}
                         canViewFinancial={canViewFinancial}
                         onDuplicate={handleDuplicateService}
@@ -2274,8 +2042,6 @@ const App = () => {
                           onDelete={deletarServico}
                           onSort={handleSort}
                           sortConfig={sortConfig}
-                          filtrosConsultores={filtrosConsultores}
-                          setFiltrosConsultores={setFiltrosConsultores}
                           isAdmin={canManageOperation}
                           canViewFinancial={canViewFinancial}
                           onDuplicate={handleDuplicateService}
@@ -2287,6 +2053,7 @@ const App = () => {
                           <ServicesKanban
                             servicos={servicosFiltradosData}
                             onEditService={editarServico}
+                            onDuplicate={handleDuplicateService}
                             onStatusChange={alterarStatusRapido}
                             canViewFinancial={canViewFinancial}
                           />
@@ -2369,6 +2136,8 @@ const App = () => {
                     userRole={userRole}
                     consultoriaId={profileData?.consultoria_id}
                     showToast={showToast}
+                    onApontar={apontarPelaDemanda}
+                    preparandoDemanda={preparandoDemanda}
                   />
                 )}
 
@@ -2377,6 +2146,8 @@ const App = () => {
                   <TeamCalendar
                     userId={session?.user?.id}
                     userRole={userRole}
+                    consultoriaId={consultoriaId}
+                    contextoAtivo={contextoAtivo}
                     showToast={showToast}
                   />
                 )}
@@ -2391,7 +2162,7 @@ const App = () => {
                 )}
 
                 {/* RELATÓRIOS - ADMIN/DONO/SUPER ADMIN */}
-                {activeTab === "reports" && isAdmin && <Reports />}
+                {activeTab === "reports" && isAdmin && <Reports demandasDaConsultoria={listaDemandas} />}
 
                 {/* EQUIPE - ADMIN/DONO/SUPER ADMIN */}
                 {activeTab === "team" && isAdmin && (
@@ -2430,11 +2201,15 @@ const App = () => {
           setShowModal(false);
 
           setEditingService(null);
+          setOrigemDemanda(null);
 
           resetForm();
         }}
-        onSave={salvarServico}
+        onSalvo={atualizarListaAposSalvar}
         onDelete={executarExclusaoServico}
+        contexto={contextoOperacoes}
+        origemDemanda={origemDemanda}
+        demandaEditada={editingService?.demandas}
         formData={formData}
         setFormData={setFormData}
         clientes={clientesAtivos}
@@ -2508,7 +2283,7 @@ const App = () => {
         onClose={() => setStatusEmMassaPendente(null)}
         onConfirm={confirmarBulkStatusUpdate}
         title="Alterar Status em Massa?"
-        message={`Tem certeza que deseja alterar o status de ${selectedIds.length} serviço(s) para "${statusEmMassaPendente}"?`}
+        message={`Tem certeza que deseja alterar o status de ${statusEmMassaPendente?.ids.length} serviço(s) para "${statusEmMassaPendente?.status}"?`}
         confirmText="Sim, alterar"
         cancelText="Cancelar"
         type="info"

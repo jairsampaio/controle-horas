@@ -188,11 +188,17 @@ const ConsultantMultiSelect = ({ options, selected, onChange }) => {
 };
 
 // --- COMPONENTE PRINCIPAL (TeamCalendar) ---
-const TeamCalendar = ({ userId, userRole, showToast }) => {
+const TeamCalendar = ({ userId, userRole, consultoriaId, contextoAtivo, showToast }) => {
   const [events, setEvents] = useState([]);
   const [team, setTeam] = useState([]);
-  const [, setLoading] = useState(true); 
+  const [carregandoAgenda, setCarregandoAgenda] = useState(true);
+  const [erroAgenda, setErroAgenda] = useState(false);
+  const consultaAgenda = useRef(0);
   const [modalOpen, setModalOpen] = useState(false);
+  const [erroFormulario, setErroFormulario] = useState("");
+  const [salvando, setSalvando] = useState(false);
+  const gravando = useRef(false);
+  const rascunhoId = useRef(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [filterConsultant, setFilterConsultant] = useState(['todos']);
   
@@ -215,16 +221,16 @@ const TeamCalendar = ({ userId, userRole, showToast }) => {
 
   const fetchTeam = useCallback(async () => {
     if (!isAdmin) return;
-    const { data: profile } = await supabase.from('profiles').select('consultoria_id').eq('id', userId).single();
-    if (!profile) return;
-    const { data } = await supabase.from('profiles').select('id, nome, email').eq('consultoria_id', profile.consultoria_id).order('nome');
+    const { data } = await supabase.from('profiles').select('id, nome, email').eq('consultoria_id', consultoriaId).order('nome');
     setTeam(data || []);
-  }, [isAdmin, userId]);
+  }, [isAdmin, consultoriaId]);
 
   const fetchEvents = useCallback(async () => {
-    setLoading(true);
+    const consulta = ++consultaAgenda.current;
+    setCarregandoAgenda(true);
+    setErroAgenda(false);
     try {
-      let query = supabase.from('agenda_eventos').select('*');
+      let query = supabase.from('agenda_eventos').select('*').eq('consultoria_id', consultoriaId);
 
       if (isAdmin) {
           if (!filterConsultant.includes('todos')) {
@@ -235,6 +241,7 @@ const TeamCalendar = ({ userId, userRole, showToast }) => {
       }
 
       const { data, error } = await query;
+      if (consulta !== consultaAgenda.current) return;
       if (error) throw error;
 
       const formattedEvents = (data || []).map(evt => ({
@@ -246,16 +253,23 @@ const TeamCalendar = ({ userId, userRole, showToast }) => {
       }));
       setEvents(formattedEvents);
     } catch (error) {
+      if (consulta !== consultaAgenda.current) return;
       console.error(error);
-      if (showToast) showToast('Erro ao carregar agenda', 'erro');
+      setErroAgenda(true);
     } finally {
-      setLoading(false);
+      if (consulta === consultaAgenda.current) setCarregandoAgenda(false);
     }
-  }, [isAdmin, filterConsultant, userId, showToast]);
+  }, [isAdmin, filterConsultant, userId, consultoriaId]);
 
-  useEffect(() => { fetchTeam(); fetchEvents(); }, [fetchTeam, fetchEvents]);
+  useEffect(() => { fetchTeam(); }, [fetchTeam]);
+  useEffect(() => {
+    fetchEvents();
+    return () => { consultaAgenda.current += 1; };
+  }, [fetchEvents]);
 
   const handleSelectSlot = ({ start, end }) => {
+    setErroFormulario("");
+    rascunhoId.current = null;
     let preSelectedConsultant = userId;
     if (isAdmin && filterConsultant.length === 1 && filterConsultant[0] !== 'todos') {
         preSelectedConsultant = filterConsultant[0];
@@ -280,6 +294,7 @@ const TeamCalendar = ({ userId, userRole, showToast }) => {
   };
 
   const handleSelectEvent = (event) => {
+    setErroFormulario("");
     setFormData({
       id: event.id,
       titulo: event.titulo,
@@ -294,14 +309,20 @@ const TeamCalendar = ({ userId, userRole, showToast }) => {
     setModalOpen(true);
   };
 
+  const escopoEvento = (query, id) => {
+    const filtrada = query.eq('id', id).eq('consultoria_id', consultoriaId);
+    return isAdmin ? filtrada : filtrada.eq('consultor_id', userId);
+  };
+
   const handleEventDrop = async ({ event, start, end }) => {
     try {
-      const { error } = await supabase.from('agenda_eventos').update({
+      if (!contextoAtivo()) return;
+      const { error, data } = await escopoEvento(supabase.from('agenda_eventos').update({
         inicio: start.toISOString(),
         fim: end.toISOString()
-      }).eq('id', event.id);
+      }), event.id).select('id').single();
 
-      if (error) throw error;
+      if (error || !data?.id) throw new Error('Movimentação não confirmada');
       setEvents(prev => prev.map(ev => ev.id === event.id ? { ...ev, start, end } : ev));
       if (showToast) showToast('Horário atualizado!', 'sucesso');
     } catch (error) {
@@ -316,34 +337,59 @@ const TeamCalendar = ({ userId, userRole, showToast }) => {
 
   const handleSave = async (e) => {
     e.preventDefault();
-    try {
-      const { data: profile } = await supabase.from('profiles').select('consultoria_id').eq('id', userId).single();
-      const inicioISO = new Date(`${formData.data_inicio}T${formData.hora_inicio}`).toISOString();
-      const fimISO = new Date(`${formData.data_fim}T${formData.hora_fim}`).toISOString();
+    if (gravando.current) return;
+    setErroFormulario("");
+    if (!contextoAtivo() || !consultoriaId) {
+      setErroFormulario("A sessão mudou. Abra a Agenda novamente.");
+      return;
+    }
+    const responsavel = formData.consultor_id;
+    if (responsavel !== userId && (!isAdmin || !team.some(({ id }) => id === responsavel))) {
+      setErroFormulario("Selecione um responsável desta consultoria.");
+      return;
+    }
+    const inicio = new Date(`${formData.data_inicio}T${formData.hora_inicio}`);
+    const fim = new Date(`${formData.data_fim}T${formData.hora_fim}`);
+    if (!(fim > inicio)) {
+      setErroFormulario("O término deve ser posterior ao início.");
+      return;
+    }
 
+    gravando.current = true;
+    setSalvando(true);
+    try {
       const payload = {
-        consultoria_id: profile.consultoria_id,
-        consultor_id: formData.consultor_id,
+        consultoria_id: consultoriaId,
+        consultor_id: responsavel,
         titulo: formData.titulo,
         descricao: formData.descricao,
-        inicio: inicioISO,
-        fim: fimISO,
+        inicio: inicio.toISOString(),
+        fim: fim.toISOString(),
         tipo: formData.tipo,
         criado_por: userId
       };
 
-      if (formData.id) {
-        await supabase.from('agenda_eventos').update(payload).eq('id', formData.id);
-      } else {
-        await supabase.from('agenda_eventos').insert([payload]);
+      const tabela = supabase.from('agenda_eventos');
+      if (!formData.id && !rascunhoId.current) rascunhoId.current = crypto.randomUUID();
+      const gravacao = formData.id ? escopoEvento(tabela.update(payload), formData.id)
+        : tabela.insert([{ ...payload, id: rascunhoId.current }]);
+      const { data, error } = await gravacao.select('id').single();
+      if (!contextoAtivo()) return;
+      if (!formData.id && error?.code === '23505') {
+        setErroFormulario("A tentativa anterior pode ter gravado este evento. Confira a Agenda antes de criar outro.");
+        fetchEvents();
+        return;
       }
+      if (error || !data?.id) throw new Error('Gravação não confirmada');
 
       setModalOpen(false);
       fetchEvents();
       if (showToast) showToast('Salvo com sucesso!', 'sucesso');
-    } catch (error) {
-      console.error(error);
-      if (showToast) showToast('Erro ao salvar.', 'erro');
+    } catch {
+      setErroFormulario("Não foi possível confirmar a gravação. Os dados foram mantidos para você tentar novamente.");
+    } finally {
+      gravando.current = false;
+      setSalvando(false);
     }
   };
 
@@ -353,12 +399,14 @@ const TeamCalendar = ({ userId, userRole, showToast }) => {
 
   const confirmDelete = async () => {
     try {
-      await supabase.from('agenda_eventos').delete().eq('id', formData.id);
+      if (gravando.current || !contextoAtivo()) return;
+      const { data, error } = await escopoEvento(supabase.from('agenda_eventos').delete(), formData.id).select('id').single();
+      if (error || !data?.id) throw new Error('Exclusão não confirmada');
       setModalOpen(false);
       fetchEvents();
       if (showToast) showToast('Excluído.', 'sucesso');
-    } catch (error) {
-      console.error(error);
+    } catch {
+      setErroFormulario("Não foi possível confirmar a exclusão. O evento continua aberto.");
     } finally {
       setShowDeleteConfirm(false);
     }
@@ -399,10 +447,12 @@ const TeamCalendar = ({ userId, userRole, showToast }) => {
                 {formData.id ? <Clock className="text-indigo-600"/> : <Plus className="text-indigo-600"/>}
                 {formData.id ? 'Editar Evento' : 'Novo Evento'}
               </h3>
-              <button onClick={() => setModalOpen(false)} className="text-gray-400 hover:text-gray-600"><X size={24}/></button>
+              <button type="button" aria-label="Fechar evento" disabled={salvando} onClick={() => setModalOpen(false)} className="text-gray-400 hover:text-gray-600"><X size={24}/></button>
             </div>
 
-            <form onSubmit={handleSave} className="space-y-4">
+            <form onSubmit={handleSave}>
+              {erroFormulario && <p role="alert" className="mb-4 rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">{erroFormulario}</p>}
+              <fieldset disabled={salvando} className="space-y-4">
               <div>
                 <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Título</label>
                 <input type="text" value={formData.titulo} onChange={e => setFormData({...formData, titulo: e.target.value})} className="w-full border rounded-lg p-2.5 bg-gray-50 dark:bg-gray-800 dark:border-gray-700 dark:text-white font-medium" placeholder="Reunião, Entrega..." required />
@@ -452,10 +502,11 @@ const TeamCalendar = ({ userId, userRole, showToast }) => {
               )}
 
               <div className="flex gap-3 pt-2">
-                {formData.id && <button type="button" onClick={handleDelete} className="p-3 bg-red-50 text-red-600 rounded-xl hover:bg-red-100 transition-colors"><Trash2 size={20}/></button>}
+                {formData.id && <button type="button" aria-label="Excluir evento" onClick={handleDelete} className="p-3 bg-red-50 text-red-600 rounded-xl hover:bg-red-100 transition-colors"><Trash2 size={20}/></button>}
                 <button type="button" onClick={() => setModalOpen(false)} className="flex-1 py-3 bg-gray-100 text-gray-700 rounded-xl font-bold hover:bg-gray-200 transition-colors">Cancelar</button>
-                <button type="submit" className="flex-1 py-3 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 shadow-lg shadow-indigo-200 transition-all flex justify-center items-center gap-2"><Save size={20}/> Salvar</button>
+                <button type="submit" className="flex-1 py-3 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 shadow-lg shadow-indigo-200 transition-all flex justify-center items-center gap-2 disabled:opacity-50"><Save size={20}/> {salvando ? "Salvando…" : "Salvar"}</button>
               </div>
+              </fieldset>
             </form>
           </div>
         </div>,
@@ -498,9 +549,21 @@ const TeamCalendar = ({ userId, userRole, showToast }) => {
         </div>
       </div>
 
+      {erroAgenda && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-100 bg-red-50 p-3 text-sm text-red-700 dark:border-red-900 dark:bg-red-950 dark:text-red-200">
+          <span>Não foi possível carregar a Agenda.</span>
+          <button type="button" onClick={fetchEvents} className="rounded-lg px-3 py-1.5 font-bold hover:bg-red-100 dark:hover:bg-red-900">
+            Tentar novamente
+          </button>
+        </div>
+      )}
+      {carregandoAgenda && (
+        <p role="status" className="px-2 text-sm text-gray-500 dark:text-gray-400">Carregando Agenda…</p>
+      )}
+
       {/* --- VISÃO MOBILE (AGENDA LISTA) --- */}
       <div className="md:hidden flex-1 overflow-y-auto">
-        {eventsOnDay.length === 0 ? (
+        {!carregandoAgenda && !erroAgenda && eventsOnDay.length === 0 ? (
             <div className="flex flex-col items-center justify-center h-64 text-gray-400">
                 <CalendarIcon size={48} className="mb-2 opacity-20"/>
                 <p>Agenda livre neste dia.</p>

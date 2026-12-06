@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import supabase from "../services/supabase";
 import DemandModal from "./DemandModal";
+import { canalDaDemanda, correspondeFiltro, filtrarDemandasPorCanal, manterOpcoesDisponiveis } from "../utils/filtrosCascata";
 
 // --- COMPONENTE MULTI-SELECT PERSONALIZADO ---
 const MultiSelect = ({
@@ -181,7 +182,10 @@ const MultiSelect = ({
   );
 };
 
-const DemandList = ({ userRole, userId, consultoriaId, showToast }) => {
+const listarUnicos = (opcoes) => [...new Map(opcoes.filter(Boolean).map((item) => [item.id, item])).values()]
+  .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
+
+const DemandList = ({ userRole, userId, consultoriaId, showToast, onApontar, preparandoDemanda }) => {
   const [demands, setDemands] = useState([]);
   const [loading, setLoading] = useState(true);
 
@@ -191,9 +195,9 @@ const DemandList = ({ userRole, userId, consultoriaId, showToast }) => {
 
   const [searchTerm, setSearchTerm] = useState("");
 
-  const [selectedClientIds, setSelectedClientIds] = useState([]);
-  const [selectedConsultantIds, setSelectedConsultantIds] = useState([]);
-  const [selectedChannelIds, setSelectedChannelIds] = useState([]);
+  const [clientIds, setSelectedClientIds] = useState([]);
+  const [consultantIds, setSelectedConsultantIds] = useState([]);
+  const [channelIds, setSelectedChannelIds] = useState([]);
 
   const [quickFilter, setQuickFilter] = useState("todas");
 
@@ -225,9 +229,9 @@ const DemandList = ({ userRole, userId, consultoriaId, showToast }) => {
         .select(
           `
           *,
-          clientes (id, nome),
-          canais (id, nome), 
-          profiles:vencedor_id (id, nome)
+          clientes (id, nome, ativo, consultoria_id),
+          canais (id, nome, consultoria_id),
+          profiles:vencedor_id (id, nome, consultoria_id)
         `
         )
         .eq("consultoria_id", consultoriaId)
@@ -261,7 +265,7 @@ const DemandList = ({ userRole, userId, consultoriaId, showToast }) => {
   // LISTAS ÚNICAS PARA FILTROS
   // ---------------------------------------------------------
   const uniqueChannels = useMemo(() => {
-    const channels = demands.map((d) => d.canais).filter(Boolean);
+    const channels = demands.map((d) => d.canais).filter((item) => item?.consultoria_id === consultoriaId);
 
     const unique = [
       ...new Map(channels.map((item) => [item.id, item])).values(),
@@ -277,23 +281,24 @@ const DemandList = ({ userRole, userId, consultoriaId, showToast }) => {
     }
 
     return unique;
-  }, [demands]);
+  }, [demands, consultoriaId]);
 
-  const uniqueClients = useMemo(() => {
-    const clients = demands.map((d) => d.clientes).filter(Boolean);
+  const selectedChannelIds = manterOpcoesDisponiveis(channelIds, uniqueChannels.map(({ id }) => id));
+  const demandasDoCanal = filtrarDemandasPorCanal(demands, selectedChannelIds);
+  const uniqueClients = listarUnicos(demandasDoCanal.map(({ clientes }) => clientes)
+    .filter((item) => item?.consultoria_id === consultoriaId));
+  const selectedClientIds = manterOpcoesDisponiveis(clientIds, uniqueClients.map(({ id }) => id));
+  const uniqueConsultants = listarUnicos(demandasDoCanal
+    .filter((demanda) => correspondeFiltro(selectedClientIds, demanda.cliente_id))
+    .map(({ profiles }) => profiles).filter((item) => item?.consultoria_id === consultoriaId));
+  const selectedConsultantIds = manterOpcoesDisponiveis(consultantIds, uniqueConsultants.map(({ id }) => id));
 
-    return [...new Map(clients.map((item) => [item.id, item])).values()].sort(
-      (a, b) => a.nome.localeCompare(b.nome)
-    );
-  }, [demands]);
-
-  const uniqueConsultants = useMemo(() => {
-    const consultants = demands.map((d) => d.profiles).filter(Boolean);
-
-    return [
-      ...new Map(consultants.map((item) => [item.id, item])).values(),
-    ].sort((a, b) => a.nome.localeCompare(b.nome));
-  }, [demands]);
+  useEffect(() => {
+    if (loading) return;
+    setSelectedChannelIds(selectedChannelIds);
+    setSelectedClientIds(selectedClientIds);
+    setSelectedConsultantIds(selectedConsultantIds);
+  }, [loading, selectedChannelIds, selectedClientIds, selectedConsultantIds]);
 
   // ---------------------------------------------------------
   // FILTROS
@@ -304,18 +309,7 @@ const DemandList = ({ userRole, userId, consultoriaId, showToast }) => {
         d.titulo.toLowerCase().includes(searchTerm.toLowerCase()) ||
         d.clientes?.nome?.toLowerCase().includes(searchTerm.toLowerCase());
 
-      let matchesChannel = true;
-
-      if (selectedChannelIds.length > 0) {
-        const wantsNoChannel = selectedChannelIds.includes("sem-canal");
-
-        const wantsSpecificChannel = selectedChannelIds.some(
-          (id) => id !== "sem-canal" && d.canal_id === id
-        );
-
-        matchesChannel =
-          (wantsNoChannel && !d.canal_id) || wantsSpecificChannel;
-      }
+      const matchesChannel = correspondeFiltro(selectedChannelIds, canalDaDemanda(d));
 
       const matchesClient =
         selectedClientIds.length > 0
@@ -367,6 +361,24 @@ const DemandList = ({ userRole, userId, consultoriaId, showToast }) => {
   const handleEditDemand = (demand) => {
     setSelectedDemand(demand);
     setIsModalOpen(true);
+  };
+
+  const botaoApontar = (demand) => {
+    if (demand.status === "Cancelada" || demand.clientes?.consultoria_id !== consultoriaId ||
+      demand.clientes.ativo === false) return null;
+    return (
+      <button
+        type="button"
+        disabled={Boolean(preparandoDemanda)}
+        onClick={(event) => {
+          event.stopPropagation();
+          onApontar(demand.id);
+        }}
+        className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-xs font-bold text-indigo-600 hover:bg-indigo-50 disabled:opacity-50 dark:text-indigo-300 dark:hover:bg-indigo-900/30"
+      >
+        <Clock size={14} /> {preparandoDemanda === demand.id ? "Abrindo…" : "Apontar horas"}
+      </button>
+    );
   };
 
   const handleModalSuccess = () => {
@@ -628,7 +640,8 @@ const DemandList = ({ userRole, userId, consultoriaId, showToast }) => {
                       </p>
                     </div>
 
-                    <div className="bg-gray-50 dark:bg-gray-700 p-2 rounded-lg text-gray-400 group-hover:text-indigo-600 transition-colors">
+                    <div className="flex items-center gap-1 rounded-lg bg-gray-50 p-1 text-gray-400 transition-colors group-hover:text-indigo-600 dark:bg-gray-700">
+                      {botaoApontar(demand)}
                       <ChevronRight size={16} />
                     </div>
                   </div>
@@ -745,10 +758,10 @@ const DemandList = ({ userRole, userId, consultoriaId, showToast }) => {
                         </td>
 
                         <td className="px-4 py-3 text-right">
-                          <ChevronRight
-                            size={16}
-                            className="text-gray-300 group-hover:text-indigo-600"
-                          />
+                          <div className="flex items-center justify-end gap-1">
+                            {botaoApontar(demand)}
+                            <ChevronRight size={16} className="text-gray-300 group-hover:text-indigo-600" />
+                          </div>
                         </td>
                       </tr>
                     ))}
